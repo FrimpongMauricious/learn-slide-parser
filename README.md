@@ -6,18 +6,28 @@ backend (e.g. a Spring Boot service) — it has no auth or database layer.
 
 ## Supported file types
 
-| Type   | Extensions           | Library used       | "Slide" unit          |
-|--------|-----------------------|---------------------|------------------------|
-| PPTX   | `.pptx`               | python-pptx         | one per slide          |
-| PDF    | `.pdf`                | PyMuPDF (fitz)       | one per page           |
-| DOCX   | `.docx`               | python-docx          | one per heading/page break (or fixed-size chunk if none found) |
-| Image  | `.png`, `.jpg`, `.jpeg` | pytesseract (OCR)   | whole image = 1 slide  |
+| Type         | Extensions              | Library used                                     | "Slide" unit                                                   |
+|--------------|-------------------------|--------------------------------------------------|----------------------------------------------------------------|
+| PPTX         | `.pptx`                 | python-pptx                                      | one per slide                                                  |
+| PDF          | `.pdf`                  | PyMuPDF (fitz)                                   | one per page                                                   |
+| DOCX         | `.docx`                 | python-docx                                      | one per heading/page break (or fixed-size chunk if none found) |
+| Image        | `.png`, `.jpg`, `.jpeg` | pytesseract (OCR)                                | whole image = 1 slide                                          |
+| PPT (legacy) | `.ppt`                  | LibreOffice (converted to `.pptx`) + python-pptx | one per slide                                                  |
+| DOC (legacy) | `.doc`                  | LibreOffice (converted to `.docx`) + python-docx | one per heading/page break (or fixed-size chunk if none found) |
+
+Legacy `.ppt`/`.doc` uploads are first converted to `.pptx`/`.docx` via headless
+LibreOffice (see `utils/legacy_converter.py`), then parsed with the same
+parser used for native uploads of that format. The response's `file_type`
+reflects the resolved modern type (`pptx`/`docx`), not `ppt`/`doc`.
 
 ## Prerequisites
 
 - Python 3.10+
 - **Tesseract OCR** installed as a system dependency (required for image parsing —
   the `pytesseract` Python package is only a wrapper and will not work without it).
+- **LibreOffice** installed as a system dependency (required for legacy `.ppt`/`.doc`
+  support — it's invoked via `subprocess` as an external program, not a Python package,
+  so `pip install` alone will not make it available).
 
 ### Installing Tesseract OCR
 
@@ -39,6 +49,29 @@ brew install tesseract
 ```bash
 sudo apt-get update
 sudo apt-get install tesseract-ocr
+```
+
+### Installing LibreOffice (for legacy .ppt/.doc support)
+
+**Windows**
+1. Download the installer from [libreoffice.org](https://www.libreoffice.org/download/download/).
+2. Run it (default install path: `C:\Program Files\LibreOffice\program\soffice.exe`).
+3. Add that folder to your `PATH`, or reference `soffice.exe` directly — same situation
+   as Tesseract above:
+   ```python
+   import utils.legacy_converter as legacy_converter
+   legacy_converter.SOFFICE_CMD = r"C:\Program Files\LibreOffice\program\soffice.exe"
+   ```
+
+**macOS**
+```bash
+brew install --cask libreoffice
+```
+
+**Linux (Debian/Ubuntu)**
+```bash
+sudo apt-get update
+sudo apt-get install libreoffice
 ```
 
 ## Setup
@@ -106,4 +139,12 @@ curl -X POST http://localhost:8000/parse \
 # Image (OCR)
 curl -X POST http://localhost:8000/parse \
   -F "file=@whiteboard.png"
+
+# Legacy PPT (converted to PPTX before parsing)
+curl -X POST http://localhost:8000/parse \
+  -F "file=@old_lecture.ppt"
+
+# Legacy DOC (converted to DOCX before parsing)
+curl -X POST http://localhost:8000/parse \
+  -F "file=@old_handout.doc"
 ```
