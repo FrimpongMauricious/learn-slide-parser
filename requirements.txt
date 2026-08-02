@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+python-pptx
+pymupdf
+python-docx
+pytesseract
+pillow
+python-multipart

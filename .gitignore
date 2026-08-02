@@ -1,0 +1,35 @@
+# Python bytecode/cache
+__pycache__/
+*.py[cod]
+*.pyd
+
+# Virtual environments
+venv/
+env/
+.venv/
+ENV/
+
+# Environment/secrets
+.env
+.env.*
+
+# IDE/editor
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Runtime temp/working dirs
+tmp/
+temp/
+*.tmp
+
+# Test/upload artifacts
+uploads/
+sample_uploads/
+
+# Logs
+*.log
