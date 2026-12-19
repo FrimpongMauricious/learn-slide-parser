@@ -1,35 +1,30 @@
-"""Generates multiple-choice questions from slide text using the OpenAI API.
+"""Generates multiple-choice questions from slide text using the Claude API.
 
 Each slide's text is sent to the model independently: one bad or rate-limited
-slide should never take down the rest of the batch, so every OpenAI/JSON/
-schema failure here is caught, logged, and turned into "no questions for this
-slide" rather than an exception that propagates up.
+slide should never take down the rest of the batch, so every API/JSON/schema
+failure here is caught, logged, and turned into "no questions for this slide"
+rather than an exception that propagates up.
 
-The one exception is account-level failures (exhausted quota/credits, invalid
-API key): those affect every slide identically, so they raise
+The one exception is account-level failures (invalid API key, billing problem,
+spend limit reached, model not found): those affect every slide identically, so they raise
 AIServiceUnavailableError immediately instead of being retried per slide.
 """
 import json
 import logging
 import os
 import time
+from dataclasses import dataclass, field
 
+import anthropic
 from dotenv import load_dotenv
-from openai import (
-    APIConnectionError,
-    APITimeoutError,
-    AuthenticationError,
-    InternalServerError,
-    OpenAI,
-    OpenAIError,
-    RateLimitError,
-)
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-MODEL = "gpt-4o-mini"
+MODEL = "claude-haiku-5-5"
+
+MAX_OUTPUT_TOKENS = 16000
 
 # Slides with fewer words than this (title slides, "THANK YOU" slides, etc.)
 # are skipped rather than forced into a question.
@@ -37,24 +32,22 @@ MIN_WORDS_FOR_QUESTIONS = 15
 
 VALID_DIFFICULTIES = {"easy", "medium", "hard"}
 
-# OpenAI returns these codes with HTTP 429 when the account itself can't serve
-# requests (as opposed to a transient per-minute rate limit). Retrying them is
-# pointless, so they abort the whole batch.
-ACCOUNT_LEVEL_ERROR_CODES = {"insufficient_quota", "credit_balance_exhausted"}
+# Error types / codes that mean the account itself can't serve requests (as
+# opposed to a transient per-minute rate limit). Retrying them is pointless,
+# so they abort the whole batch.
+ACCOUNT_LEVEL_ERROR_TYPES = {
+    "authentication_error",
+    "billing_error",
+    "permission_error",
+    "not_found_error",  # model not found / not available to this account
+}
+ACCOUNT_LEVEL_ERROR_CODES = {"enforced_spend_limit_reached"}
 
 # The SDK's own retries are disabled (max_retries=0 on the client) so that
-# account-level 429s fail instantly; transient errors are retried here instead,
-# matching the SDK's default of 2 retries.
+# account-level errors fail instantly; transient errors are retried here
+# instead, matching the SDK's default of 2 retries.
 MAX_TRANSIENT_RETRIES = 2
 MAX_RETRY_DELAY_SECONDS = 8.0
-
-
-class AIServiceUnavailableError(Exception):
-    """The OpenAI account can't serve any request (quota exhausted, bad key).
-
-    Raised instead of returning [] so callers can stop the whole batch and
-    report the outage, rather than mistaking it for "no content".
-    """
 
 SYSTEM_PROMPT = """You are an assistant that writes multiple-choice quiz questions from lecture slide content.
 
@@ -65,40 +58,75 @@ Rules for each question:
 - Exactly one option is correct, and "correct_answer" must exactly match one of the 4 option strings.
 - Assign a "difficulty" of "easy", "medium", or "hard".
 - Assign a short "topic_tag" summarizing the slide's subject.
-
-Return ONLY valid JSON, no prose, no markdown code fences, matching exactly this schema:
-{
-  "questions": [
-    {
-      "question_text": "string",
-      "options": ["string", "string", "string", "string"],
-      "correct_answer": "string (must exactly match one of the options)",
-      "difficulty": "easy" | "medium" | "hard",
-      "topic_tag": "string"
-    }
-  ]
-}
 """
 
+# Enforced by the API via structured outputs, so the response is always
+# parseable JSON in this shape. Counts (1-3 questions, 4 options) and
+# correct_answer-in-options are still checked by _validate_response.
+QUESTIONS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "questions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "question_text": {"type": "string"},
+                    "options": {"type": "array", "items": {"type": "string"}},
+                    "correct_answer": {"type": "string"},
+                    "difficulty": {"type": "string", "enum": ["easy", "medium", "hard"]},
+                    "topic_tag": {"type": "string"},
+                },
+                "required": ["question_text", "options", "correct_answer", "difficulty", "topic_tag"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["questions"],
+    "additionalProperties": False,
+}
 
-def get_openai_client() -> OpenAI:
-    """Build the OpenAI client from the configured API key.
+
+class AIServiceUnavailableError(Exception):
+    """The Claude account can't serve any request (bad key, billing, spend cap).
+
+    Raised instead of returning [] so callers can stop the whole batch and
+    report the outage, rather than mistaking it for "no content".
+    """
+
+
+# Per-slide outcomes reported by generate_questions_for_slide.
+SUCCEEDED = "succeeded"                  # valid questions returned
+SKIPPED_SHORT = "skipped_short"          # too little text; never sent to Claude
+REFUSED = "refused"                      # Claude declined the slide
+TRANSIENT_FAILURE = "transient_failure"  # connection/timeout/overload/rate limit/5xx, after retries
+FAILED = "failed"                        # other API error, truncation, invalid JSON/schema
+
+
+@dataclass
+class SlideResult:
+    status: str
+    questions: list[dict] = field(default_factory=list)
+
+
+def get_ai_client() -> anthropic.Anthropic:
+    """Build the Claude client from the configured API key.
 
     Raises:
-        RuntimeError: if OPENAI_API_KEY isn't set. This is a config problem
+        RuntimeError: if ANTHROPIC_API_KEY isn't set. This is a config problem
             (not a per-slide transient failure), so callers should treat it
             as fatal for the whole request rather than skipping and retrying.
     """
-    api_key = os.getenv("OPENAI_API_KEY")
+    api_key = os.getenv("ANTHROPIC_API_KEY")
     if not api_key:
         raise RuntimeError(
-            "OPENAI_API_KEY is not set. Copy .env.example to .env and fill in "
+            "ANTHROPIC_API_KEY is not set. Copy .env.example to .env and fill in "
             "your key, or export it as an environment variable."
         )
-    # max_retries=0: the SDK would otherwise retry every 429 (including
-    # insufficient_quota) with backoff, burning seconds per slide on a dead
+    # max_retries=0: the SDK would otherwise retry every 429 (including a
+    # reached spend limit) with backoff, burning seconds per slide on a dead
     # account. Transient errors are retried in generate_questions_for_slide.
-    return OpenAI(api_key=api_key, max_retries=0)
+    return anthropic.Anthropic(api_key=api_key, max_retries=0)
 
 
 def should_skip_slide(text: str) -> bool:
@@ -106,16 +134,39 @@ def should_skip_slide(text: str) -> bool:
     return len(text.split()) < MIN_WORDS_FOR_QUESTIONS
 
 
-def _is_account_level_error(exc: OpenAIError) -> bool:
-    """True for errors that mean the account itself is unusable."""
-    if isinstance(exc, AuthenticationError):
+def _error_code(exc: anthropic.APIStatusError) -> str | None:
+    """The stable error.details.error_code, if the API sent one."""
+    code = getattr(exc, "error_code", None)
+    if code:
+        return code
+    body = exc.body if isinstance(exc.body, dict) else {}
+    error = body.get("error", body)
+    details = error.get("details") if isinstance(error, dict) else None
+    return details.get("error_code") if isinstance(details, dict) else None
+
+
+def _is_account_level_error(exc: anthropic.APIError) -> bool:
+    """True for errors that mean the account or configuration is unusable."""
+    # NotFoundError (404 not_found_error): the configured MODEL doesn't exist
+    # or isn't available to this account, so every slide would fail the same way.
+    if isinstance(
+        exc,
+        (anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.NotFoundError),
+    ):
         return True
-    if isinstance(exc, RateLimitError):
-        return exc.code in ACCOUNT_LEVEL_ERROR_CODES or exc.type in ACCOUNT_LEVEL_ERROR_CODES
+    if isinstance(exc, anthropic.APIStatusError):
+        return exc.type in ACCOUNT_LEVEL_ERROR_TYPES or _error_code(exc) in ACCOUNT_LEVEL_ERROR_CODES
     return False
 
 
-def _retry_delay(exc: OpenAIError, attempt: int) -> float:
+def _is_transient_error(exc: anthropic.APIError) -> bool:
+    """Rate limits, overload, server errors, and network failures/timeouts."""
+    return isinstance(
+        exc, (anthropic.RateLimitError, anthropic.InternalServerError, anthropic.APIConnectionError)
+    )
+
+
+def _retry_delay(exc: anthropic.APIError, attempt: int) -> float:
     """Seconds to wait before retry number `attempt` (0-based).
 
     Honors a server-sent Retry-After header when present, otherwise uses
@@ -175,76 +226,88 @@ def _validate_response(parsed: object) -> list[dict] | None:
     return questions
 
 
-def generate_questions_for_slide(client: OpenAI, slide_number: int, text: str) -> list[dict]:
+def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int, text: str) -> SlideResult:
     """Generate and validate MCQs for a single slide's text.
 
-    Returns a list of validated question dicts, each tagged with
-    "slide_number". Returns an empty list (never raises) if the slide is
-    skipped for having too little content, the OpenAI call fails, or the AI
-    response fails schema validation — all of those are logged and treated as
-    "no questions for this slide".
+    Returns a SlideResult. On SUCCEEDED, .questions holds the validated
+    question dicts, each tagged with "slide_number". Every other status
+    (skipped for too little content, refused, transient or other API failure,
+    truncated or invalid response) is logged and has no questions; the status
+    lets the caller tell "nothing to quiz on" apart from "the AI is down".
 
     Raises:
-        AIServiceUnavailableError: on account-level failures (exhausted
-            quota/credits, 401 authentication errors). These are not retried
-            and the caller should stop processing further slides.
+        AIServiceUnavailableError: on account-level failures (invalid key,
+            billing problem, spend limit reached, model not found). These are not retried and
+            the caller should stop processing further slides.
     """
     if should_skip_slide(text):
         logger.info("Slide %d: skipped (too little content to quiz on).", slide_number)
-        return []
+        return SlideResult(SKIPPED_SHORT)
 
     attempt = 0
     while True:
         try:
-            response = client.chat.completions.create(
+            response = client.messages.create(
                 model=MODEL,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": text},
-                ],
-                temperature=0.7,
-                response_format={"type": "json_object"},
+                max_tokens=MAX_OUTPUT_TOKENS,
+                system=SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": text}],
+                output_config={
+                    "effort": "medium",
+                    "format": {"type": "json_schema", "schema": QUESTIONS_SCHEMA},
+                },
             )
             break
-        except OpenAIError as exc:
+        except anthropic.APIError as exc:
             if _is_account_level_error(exc):
                 # Same failure for every slide: don't retry, don't continue.
                 raise AIServiceUnavailableError(
-                    f"OpenAI account-level error on slide {slide_number}: {exc}"
+                    f"Claude account-level error on slide {slide_number}: {exc}"
                 ) from exc
 
-            transient = isinstance(exc, (RateLimitError, APIConnectionError, InternalServerError))
+            transient = _is_transient_error(exc)
             if transient and attempt < MAX_TRANSIENT_RETRIES:
                 delay = _retry_delay(exc, attempt)
                 attempt += 1
                 logger.info(
-                    "Slide %d: transient OpenAI error, retry %d/%d in %.1fs. %s",
+                    "Slide %d: transient Claude API error, retry %d/%d in %.1fs. %s",
                     slide_number, attempt, MAX_TRANSIENT_RETRIES, delay, exc,
                 )
                 time.sleep(delay)
                 continue
 
-            if isinstance(exc, RateLimitError):
-                logger.warning("Slide %d: OpenAI rate limit hit, skipping this slide. %s", slide_number, exc)
-            elif isinstance(exc, APITimeoutError):
-                logger.warning("Slide %d: OpenAI request timed out, skipping this slide. %s", slide_number, exc)
+            if isinstance(exc, anthropic.RateLimitError):
+                logger.warning("Slide %d: Claude rate limit hit, skipping this slide. %s", slide_number, exc)
+            elif isinstance(exc, anthropic.APITimeoutError):
+                logger.warning("Slide %d: Claude request timed out, skipping this slide. %s", slide_number, exc)
             else:
-                # Catch-all for any other OpenAI SDK error (server errors, etc.)
-                # so a single slide's failure can't take down the rest of the batch.
-                logger.warning("Slide %d: OpenAI API error, skipping this slide. %s", slide_number, exc)
-            return []
+                # Catch-all for any other API error (server errors, bad
+                # request, etc.) so a single slide's failure can't take down
+                # the rest of the batch.
+                logger.warning("Slide %d: Claude API error, skipping this slide. %s", slide_number, exc)
+            return SlideResult(TRANSIENT_FAILURE if transient else FAILED)
 
-    raw_content = response.choices[0].message.content
+    if response.stop_reason == "refusal":
+        logger.warning("Slide %d: model declined this slide, skipping it.", slide_number)
+        return SlideResult(REFUSED)
+    if response.stop_reason == "max_tokens":
+        logger.warning("Slide %d: response hit max_tokens, skipping this slide.", slide_number)
+        return SlideResult(FAILED)
+
+    raw_content = next((block.text for block in response.content if block.type == "text"), None)
 
     try:
         parsed = json.loads(raw_content)
     except (json.JSONDecodeError, TypeError) as exc:
         logger.warning("Slide %d: AI response was not valid JSON, skipping this slide. %s", slide_number, exc)
-        return []
+        return SlideResult(FAILED)
 
     validated_questions = _validate_response(parsed)
     if validated_questions is None:
         logger.warning("Slide %d: AI response failed schema validation, skipping this slide.", slide_number)
-        return []
+        return SlideResult(FAILED)
 
-    return [{**question, "slide_number": slide_number} for question in validated_questions]
+    return SlideResult(
+        SUCCEEDED,
+        [{**question, "slide_number": slide_number} for question in validated_questions],
+    )

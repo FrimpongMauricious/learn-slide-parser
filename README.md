@@ -28,7 +28,7 @@ reflects the resolved modern type (`pptx`/`docx`), not `ppt`/`doc`.
 - **LibreOffice** installed as a system dependency (required for legacy `.ppt`/`.doc`
   support — it's invoked via `subprocess` as an external program, not a Python package,
   so `pip install` alone will not make it available).
-- An **OpenAI API key** (required for `POST /generate-questions` only — the other
+- A **Claude API key** (required for `POST /generate-questions` only — the other
   endpoints work without one).
 
 ### Installing Tesseract OCR
@@ -89,7 +89,7 @@ source venv/bin/activate
 # 2. Install Python dependencies
 pip install -r requirements.txt
 
-# 3. Set up your .env file (see "Setting up the OpenAI API key" below)
+# 3. Set up your .env file (see "Setting up the Claude API key" below)
 cp .env.example .env
 
 # 4. Run the service
@@ -98,18 +98,18 @@ uvicorn main:app --reload --host 0.0.0.0 --port 8000
 
 The service will be available at `http://localhost:8000`.
 
-### Setting up the OpenAI API key
+### Setting up the Claude API key
 
-`POST /generate-questions` calls the OpenAI API and needs an API key. Locally, this
+`POST /generate-questions` calls the Claude API and needs an API key. Locally, this
 is loaded from a `.env` file via `python-dotenv` (see `utils/question_generator.py`):
 
 1. Copy the example file: `cp .env.example .env` (Windows: `copy .env.example .env`).
-2. Open `.env` and set `OPENAI_API_KEY` to a real key from
-   [platform.openai.com](https://platform.openai.com/api-keys).
+2. Open `.env` and set `ANTHROPIC_API_KEY` to a real key from
+   [platform.claude.com](https://platform.claude.com/settings/keys).
 3. `.env` is already covered by `.gitignore` — it will never be committed. Only
    `.env.example` (with a placeholder value) is tracked in git.
 
-If `OPENAI_API_KEY` isn't set, `/generate-questions` returns a `500` with a clear
+If `ANTHROPIC_API_KEY` isn't set, `/generate-questions` returns a `500` with a clear
 message instead of crashing; `/parse`, `/health`, etc. are unaffected.
 
 ## Endpoints
@@ -141,7 +141,7 @@ Accepts a single file upload (`multipart/form-data`, field name `file`) and retu
 
 Accepts JSON in the same shape as a `/parse` response (so the two endpoints chain
 directly — parse a file, then feed the result straight in here) and generates
-multiple-choice questions per slide using the OpenAI API (`gpt-4o-mini`):
+multiple-choice questions per slide using the Claude API (`claude-haiku-5-5`):
 
 ```json
 {
@@ -187,9 +187,12 @@ Notes:
 - If a slide's AI response isn't valid JSON, doesn't have exactly 4 options, or the
   `correct_answer` doesn't match one of them, that slide's questions are dropped and
   a warning is logged — it does not fail the whole request.
-- **500** — `OPENAI_API_KEY` isn't configured (see "Setting up the OpenAI API key" above).
-- OpenAI rate limits/timeouts/API errors on an individual slide are caught, logged,
-  and skipped; remaining slides are still processed.
+- **500** — `ANTHROPIC_API_KEY` isn't configured (see "Setting up the Claude API key" above).
+- **503** `{"detail": "AI question generation is temporarily unavailable.", "code": "AI_UNAVAILABLE"}`
+  — account-level failure (invalid key, billing problem, spend limit reached). Not
+  retried; the real reason is logged server-side.
+- Claude rate limits/overload/timeouts/API errors on an individual slide are retried
+  up to 2 times, then logged and skipped; remaining slides are still processed.
 
 ## curl examples
 

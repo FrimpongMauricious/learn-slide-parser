@@ -6,5 +6,6 @@ python-docx
 pytesseract
 pillow
 python-multipart
-openai
+anthropic
 python-dotenv
+brotli>=1.2

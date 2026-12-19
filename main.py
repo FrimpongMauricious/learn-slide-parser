@@ -17,9 +17,12 @@ from parsers.pdf_parser import parse_pdf
 from parsers.pptx_parser import parse_pptx
 from utils.legacy_converter import convert_legacy_office
 from utils.question_generator import (
+    REFUSED,
+    SKIPPED_SHORT,
+    TRANSIENT_FAILURE,
     AIServiceUnavailableError,
     generate_questions_for_slide,
-    get_openai_client,
+    get_ai_client,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -178,34 +181,54 @@ class GenerateQuestionsResponse(BaseModel):
     questions: list[GeneratedQuestionOut]
 
 
+def _ai_unavailable_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": "AI question generation is temporarily unavailable.",
+            "code": "AI_UNAVAILABLE",
+        },
+    )
+
+
 @app.post("/generate-questions", response_model=GenerateQuestionsResponse)
 def generate_questions(parsed: ParsedFileIn):
     # Missing/invalid API key affects every slide identically, so fail fast
     # with one clear error instead of repeating the same failure per slide.
     try:
-        client = get_openai_client()
+        client = get_ai_client()
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
     all_questions: list[dict] = []
+    statuses: list[str] = []
     try:
         for slide in parsed.slides:
-            # Per-slide OpenAI errors, invalid JSON, and schema-validation
+            # Per-slide Claude API errors, invalid JSON, and schema-validation
             # failures are logged and treated as "no questions for this slide"
             # so one bad slide can't sink the batch.
-            all_questions.extend(generate_questions_for_slide(client, slide.slide_number, slide.text))
+            result = generate_questions_for_slide(client, slide.slide_number, slide.text)
+            statuses.append(result.status)
+            all_questions.extend(result.questions)
     except AIServiceUnavailableError as exc:
         # Account-level failure (quota exhausted, bad key): every remaining
         # slide would fail the same way, so stop and report the outage
         # instead of returning an empty result that looks like "no content".
         logger.error("AI question generation unavailable: %s", exc)
-        return JSONResponse(
-            status_code=503,
-            content={
-                "detail": "AI question generation is temporarily unavailable.",
-                "code": "AI_UNAVAILABLE",
-            },
+        return _ai_unavailable_response()
+
+    # Slides too short to send, or refused by the model, aren't failures. If
+    # every other slide failed transiently (connection, timeout, overload,
+    # rate limit, 5xx) after retries, the AI is effectively down: report that
+    # instead of a 200 with zero questions that looks like "no content".
+    attempted = [s for s in statuses if s not in (SKIPPED_SHORT, REFUSED)]
+    if attempted and all(s == TRANSIENT_FAILURE for s in attempted):
+        logger.error(
+            "AI question generation unavailable: all %d slide(s) sent to Claude failed "
+            "with transient errors after retries.",
+            len(attempted),
         )
+        return _ai_unavailable_response()
 
     return GenerateQuestionsResponse(
         filename=parsed.filename,
