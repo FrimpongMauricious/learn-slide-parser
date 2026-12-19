@@ -28,6 +28,8 @@ reflects the resolved modern type (`pptx`/`docx`), not `ppt`/`doc`.
 - **LibreOffice** installed as a system dependency (required for legacy `.ppt`/`.doc`
   support — it's invoked via `subprocess` as an external program, not a Python package,
   so `pip install` alone will not make it available).
+- An **OpenAI API key** (required for `POST /generate-questions` only — the other
+  endpoints work without one).
 
 ### Installing Tesseract OCR
 
@@ -87,11 +89,28 @@ source venv/bin/activate
 # 2. Install Python dependencies
 pip install -r requirements.txt
 
-# 3. Run the service
+# 3. Set up your .env file (see "Setting up the OpenAI API key" below)
+cp .env.example .env
+
+# 4. Run the service
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
 
 The service will be available at `http://localhost:8000`.
+
+### Setting up the OpenAI API key
+
+`POST /generate-questions` calls the OpenAI API and needs an API key. Locally, this
+is loaded from a `.env` file via `python-dotenv` (see `utils/question_generator.py`):
+
+1. Copy the example file: `cp .env.example .env` (Windows: `copy .env.example .env`).
+2. Open `.env` and set `OPENAI_API_KEY` to a real key from
+   [platform.openai.com](https://platform.openai.com/api-keys).
+3. `.env` is already covered by `.gitignore` — it will never be committed. Only
+   `.env.example` (with a placeholder value) is tracked in git.
+
+If `OPENAI_API_KEY` isn't set, `/generate-questions` returns a `500` with a clear
+message instead of crashing; `/parse`, `/health`, etc. are unaffected.
 
 ## Endpoints
 
@@ -117,6 +136,60 @@ Accepts a single file upload (`multipart/form-data`, field name `file`) and retu
 
 - **400** — unsupported file type (message lists the supported types).
 - **422** — the file could not be parsed (corrupted file, OCR failure, etc.).
+
+### `POST /generate-questions`
+
+Accepts JSON in the same shape as a `/parse` response (so the two endpoints chain
+directly — parse a file, then feed the result straight in here) and generates
+multiple-choice questions per slide using the OpenAI API (`gpt-4o-mini`):
+
+```json
+{
+  "filename": "lecture1.pptx",
+  "file_type": "pptx",
+  "slide_count": 12,
+  "slides": [
+    { "slide_number": 1, "text": "Introduction to Databases" },
+    { "slide_number": 2, "text": "A database is an organized collection of data..." }
+  ]
+}
+```
+
+Returns:
+
+```json
+{
+  "filename": "lecture1.pptx",
+  "total_questions_generated": 2,
+  "questions": [
+    {
+      "slide_number": 2,
+      "question_text": "What is a database?",
+      "options": [
+        "An organized collection of data",
+        "A programming language",
+        "A type of network cable",
+        "A web browser"
+      ],
+      "correct_answer": "An organized collection of data",
+      "difficulty": "easy",
+      "topic_tag": "Databases"
+    }
+  ]
+}
+```
+
+Notes:
+
+- Slides with very little text (title slides, "THANK YOU" slides, etc. — fewer than
+  ~15 words) are skipped rather than forced into a low-quality question, so
+  `total_questions_generated` may be less than `slide_count * 3`.
+- If a slide's AI response isn't valid JSON, doesn't have exactly 4 options, or the
+  `correct_answer` doesn't match one of them, that slide's questions are dropped and
+  a warning is logged — it does not fail the whole request.
+- **500** — `OPENAI_API_KEY` isn't configured (see "Setting up the OpenAI API key" above).
+- OpenAI rate limits/timeouts/API errors on an individual slide are caught, logged,
+  and skipped; remaining slides are still processed.
 
 ## curl examples
 
@@ -147,4 +220,26 @@ curl -X POST http://localhost:8000/parse \
 # Legacy DOC (converted to DOCX before parsing)
 curl -X POST http://localhost:8000/parse \
   -F "file=@old_handout.doc"
+
+# Generate questions: pipe a /parse response straight into /generate-questions
+curl -X POST http://localhost:8000/parse -F "file=@lecture.pptx" \
+  | curl -X POST http://localhost:8000/generate-questions \
+      -H "Content-Type: application/json" \
+      -d @-
 ```
+
+Or from a saved file:
+
+```bash
+curl -X POST http://localhost:8000/parse -F "file=@lecture.pptx" -o parsed.json
+curl -X POST http://localhost:8000/generate-questions \
+  -H "Content-Type: application/json" \
+  -d @parsed.json
+```
+
+### Swagger UI
+
+With the service running, open `http://localhost:8000/docs` for interactive
+API docs. Expand `POST /generate-questions`, click "Try it out", paste in the
+JSON body from a `/parse` response (or the example above), and click
+"Execute" to see the generated questions.

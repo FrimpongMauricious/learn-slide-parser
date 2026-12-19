@@ -2,18 +2,28 @@
 per-slide or per-page text content. Intended to be called internally by a
 Spring Boot backend — no auth or persistence layer here, just parsing.
 """
+import logging
 import os
 import shutil
 import tempfile
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from parsers.docx_parser import parse_docx
 from parsers.image_parser import parse_image
 from parsers.pdf_parser import parse_pdf
 from parsers.pptx_parser import parse_pptx
 from utils.legacy_converter import convert_legacy_office
+from utils.question_generator import (
+    AIServiceUnavailableError,
+    generate_questions_for_slide,
+    get_openai_client,
+)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Slide Parser Service")
 
@@ -132,4 +142,73 @@ async def parse(file: UploadFile = File(...)):
             "slide_count": len(slides),
             "slides": slides,
         }
+    )
+
+
+# --- /generate-questions -----------------------------------------------
+# Request/response models mirror the /parse response shape so the two
+# endpoints can be chained directly (parse a file, then feed the result
+# straight into question generation).
+
+
+class SlideIn(BaseModel):
+    slide_number: int
+    text: str
+
+
+class ParsedFileIn(BaseModel):
+    filename: str
+    file_type: str
+    slide_count: int
+    slides: list[SlideIn]
+
+
+class GeneratedQuestionOut(BaseModel):
+    slide_number: int
+    question_text: str
+    options: list[str]
+    correct_answer: str
+    difficulty: str
+    topic_tag: str
+
+
+class GenerateQuestionsResponse(BaseModel):
+    filename: str
+    total_questions_generated: int
+    questions: list[GeneratedQuestionOut]
+
+
+@app.post("/generate-questions", response_model=GenerateQuestionsResponse)
+def generate_questions(parsed: ParsedFileIn):
+    # Missing/invalid API key affects every slide identically, so fail fast
+    # with one clear error instead of repeating the same failure per slide.
+    try:
+        client = get_openai_client()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    all_questions: list[dict] = []
+    try:
+        for slide in parsed.slides:
+            # Per-slide OpenAI errors, invalid JSON, and schema-validation
+            # failures are logged and treated as "no questions for this slide"
+            # so one bad slide can't sink the batch.
+            all_questions.extend(generate_questions_for_slide(client, slide.slide_number, slide.text))
+    except AIServiceUnavailableError as exc:
+        # Account-level failure (quota exhausted, bad key): every remaining
+        # slide would fail the same way, so stop and report the outage
+        # instead of returning an empty result that looks like "no content".
+        logger.error("AI question generation unavailable: %s", exc)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": "AI question generation is temporarily unavailable.",
+                "code": "AI_UNAVAILABLE",
+            },
+        )
+
+    return GenerateQuestionsResponse(
+        filename=parsed.filename,
+        total_questions_generated=len(all_questions),
+        questions=all_questions,
     )
