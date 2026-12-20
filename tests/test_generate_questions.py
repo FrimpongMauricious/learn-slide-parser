@@ -21,16 +21,19 @@ AI_UNAVAILABLE = {
 }
 
 
-def _ok_response():
+QUESTION = {
+    "question_text": "Q?",
+    "options": ["a", "b", "c", "d"],
+    "correct_answer": "a",
+    "difficulty": "easy",
+    "topic_tag": "t",
+}
+
+
+def _ok_response(questions=(QUESTION,)):
     block = MagicMock()
     block.type = "text"
-    block.text = json.dumps({"questions": [{
-        "question_text": "Q?",
-        "options": ["a", "b", "c", "d"],
-        "correct_answer": "a",
-        "difficulty": "easy",
-        "topic_tag": "t",
-    }]})
+    block.text = json.dumps({"questions": list(questions)})
     response = MagicMock()
     response.stop_reason = "end_turn"
     response.content = [block]
@@ -135,3 +138,48 @@ def test_model_not_found_returns_503_without_retrying(api, caplog):
     assert api.messages.create.call_count == 1  # no retry, no second slide
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     assert errors and "model: claude-nope" in errors[0].getMessage()
+
+
+def test_options_are_shuffled_and_correct_answer_still_matches(api, monkeypatch):
+    # Deterministic "shuffle": reverse, so the correct answer moves from first to last.
+    monkeypatch.setattr(qg.random, "shuffle", lambda items: items.reverse())
+    api.messages.create.return_value = _ok_response()
+
+    response = _post([LONG_TEXT])
+
+    assert response.status_code == 200
+    question = response.json()["questions"][0]
+    assert question["options"] == ["d", "c", "b", "a"]
+    assert question["correct_answer"] == "a"
+    assert question["correct_answer"] in question["options"]
+
+
+def test_real_shuffle_keeps_the_same_options():
+    for _ in range(50):
+        shuffled = qg._shuffle_options(QUESTION)
+        assert sorted(shuffled["options"]) == sorted(QUESTION["options"])
+        assert shuffled["correct_answer"] in shuffled["options"]
+    assert QUESTION["options"] == ["a", "b", "c", "d"]  # original not mutated
+
+
+def test_administrative_slides_with_no_questions_return_200_not_503(api):
+    # Model answers {"questions": []} for title / marking-scheme slides.
+    api.messages.create.return_value = _ok_response(questions=[])
+
+    response = _post([LONG_TEXT, LONG_TEXT])
+
+    assert response.status_code == 200
+    assert response.json()["total_questions_generated"] == 0
+    assert api.messages.create.call_count == 2
+
+
+def test_empty_answer_counts_as_success_against_transient_failures(api):
+    # Slide 1 fails transiently every attempt; slide 2 is answered with no questions.
+    api.messages.create.side_effect = (
+        [_connection_error()] * (1 + qg.MAX_TRANSIENT_RETRIES) + [_ok_response(questions=[])]
+    )
+
+    response = _post([LONG_TEXT, LONG_TEXT])
+
+    assert response.status_code == 200
+    assert response.json()["total_questions_generated"] == 0

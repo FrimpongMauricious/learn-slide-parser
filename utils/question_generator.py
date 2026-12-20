@@ -12,6 +12,7 @@ AIServiceUnavailableError immediately instead of being retried per slide.
 import json
 import logging
 import os
+import random
 import time
 from dataclasses import dataclass, field
 
@@ -49,15 +50,31 @@ ACCOUNT_LEVEL_ERROR_CODES = {"enforced_spend_limit_reached"}
 MAX_TRANSIENT_RETRIES = 2
 MAX_RETRY_DELAY_SECONDS = 8.0
 
-SYSTEM_PROMPT = """You are an assistant that writes multiple-choice quiz questions from lecture slide content.
+SYSTEM_PROMPT = """You write multiple-choice quiz questions that check whether a student understands the subject matter of a lecture.
 
-Given the text of a single slide, generate 1 to 3 multiple-choice questions based ONLY on the provided content — do not invent facts that aren't in the text.
+You will be given the text extracted from a single lecture slide. Write 0 to 3 questions about the concepts it teaches.
 
-Rules for each question:
-- Exactly 4 answer options.
-- Exactly one option is correct, and "correct_answer" must exactly match one of the 4 option strings.
-- Assign a "difficulty" of "easy", "medium", or "hard".
-- Assign a short "topic_tag" summarizing the slide's subject.
+What to test:
+- Only understanding of the subject itself: concepts, definitions, relationships, cause and effect, processes and their steps, comparisons, and applying an idea to a situation.
+- Every fact a question relies on, and the correct answer itself, must be stated in or directly follow from the slide text. Do not add outside facts, and do not ask about something the text does not say.
+
+What NOT to test (write no question about any of these):
+- Mark allocations, exam or assignment structure, question numbers, submission details.
+- Labels of figures, flowcharts or diagrams; slide titles or headings.
+- Who wrote or said something, people's names, dates or years, references or citations.
+- Anything that only makes sense while looking at the slide.
+
+Every question must stand on its own for someone who has never seen the slide. Never write "the slide", "the text", "the passage", "the flowchart", "the diagram", "the figure" or "the document"; ask about the subject directly.
+
+If the slide is administrative (title page, agenda or outline, marking scheme, references, thank-you or contact page) or teaches no concept, return {"questions": []}.
+
+Answer options:
+- Exactly 4 options, exactly one of them correct. "correct_answer" must exactly match one option string.
+- Distractors must be plausible to a student who has not mastered the topic: drawn from the same domain, and similar to the correct answer in length, grammatical form and level of detail.
+- The correct answer must not stand out. It must not usually be the longest, most detailed or most qualified option; vary which option is longest from question to question.
+- No "all of the above" or "none of the above".
+
+Also give each question a "difficulty" of "easy", "medium" or "hard", and a short "topic_tag" naming the subject concept (not the slide title).
 """
 
 # Enforced by the API via structured outputs, so the response is always
@@ -187,7 +204,8 @@ def _validate_response(parsed: object) -> list[dict] | None:
     """Validate the full parsed AI response against the required schema.
 
     Returns the list of question dicts if every question in the response is
-    well-formed, or None if any part of the response is malformed — in which
+    well-formed (an empty list is valid: the model returns it for slides with
+    nothing teachable), or None if any part of the response is malformed — in which
     case the caller drops the whole slide's questions rather than picking out
     the valid ones, since a partially-malformed response suggests the model
     didn't follow the schema and shouldn't be trusted piecemeal.
@@ -196,7 +214,7 @@ def _validate_response(parsed: object) -> list[dict] | None:
         return None
 
     questions = parsed.get("questions")
-    if not isinstance(questions, list) or not questions:
+    if not isinstance(questions, list):
         return None
 
     for question in questions:
@@ -224,6 +242,18 @@ def _validate_response(parsed: object) -> list[dict] | None:
             return None
 
     return questions
+
+
+def _shuffle_options(question: dict) -> dict:
+    """Return a copy of the question with its options in random order.
+
+    Models tend to put the correct answer in the same position; shuffling in
+    code removes that bias. correct_answer is the option's text, so it still
+    matches after shuffling.
+    """
+    options = list(question["options"])
+    random.shuffle(options)
+    return {**question, "options": options}
 
 
 def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int, text: str) -> SlideResult:
@@ -307,7 +337,13 @@ def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int,
         logger.warning("Slide %d: AI response failed schema validation, skipping this slide.", slide_number)
         return SlideResult(FAILED)
 
+    if not validated_questions:
+        logger.info("Slide %d: model found nothing teachable on this slide.", slide_number)
+
     return SlideResult(
         SUCCEEDED,
-        [{**question, "slide_number": slide_number} for question in validated_questions],
+        [
+            {**_shuffle_options(question), "slide_number": slide_number}
+            for question in validated_questions
+        ],
     )
