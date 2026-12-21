@@ -32,11 +32,8 @@ MAX_OUTPUT_TOKENS = 16000
 # are skipped rather than forced into a question.
 MIN_WORDS_FOR_QUESTIONS = 15
 
-# Per-section question cap, scaled by section length. Enforced in code
-# (the prompt states the same limits, but the model doesn't always obey).
-LONG_SECTION_WORDS = 200
-MAX_QUESTIONS_SHORT_SECTION = 3   # sections under LONG_SECTION_WORDS words
-MAX_QUESTIONS_LONG_SECTION = 5    # sections of LONG_SECTION_WORDS words or more
+# The number of questions per section is decided by the caller (see
+# utils/question_allocation.py), passed to the model, and enforced in code.
 
 # Questions that refer to the source document instead of the subject don't
 # make sense on their own, so they're dropped. Word boundaries keep e.g.
@@ -75,7 +72,7 @@ SYSTEM_PROMPT = """You write multiple-choice quiz questions that check whether a
 You will be given the text of one section of a lecture document (a slide or a page).
 
 When to write questions:
-- By default, write questions: 1 to 3 for a section under 200 words, up to 5 for a section of 200 words or more. The user message states the exact limit for each section; never exceed it. Do this for any section that explains a concept, process, definition, algorithm, comparison, cause and effect, or worked example, even if it is short or written as notes.
+- By default, write questions. The user message says how many to write for each section ("Write at most K questions"): write K when the content supports that many distinct questions, fewer only if it doesn't, and never more than K. Do this for any section that explains a concept, process, definition, algorithm, comparison, cause and effect, or worked example, even if it is short or written as notes.
 - If a section mixes administrative text with real content (for example, an exam question that also explains an algorithm, or a heading followed by an explanation), ignore the administrative part and write questions about the content.
 - Return an empty "questions" list ONLY when the whole section is clearly administrative: a title or cover page, student names and ID numbers, a table of contents, references or bibliography, acknowledgements, a "thank you" page, or nothing but mark allocations. When unsure, write questions.
 
@@ -274,13 +271,6 @@ def _validate_response(parsed: object) -> list[dict] | None:
     return questions
 
 
-def max_questions_for_section(text: str) -> int:
-    """Per-section question cap: 3 under LONG_SECTION_WORDS words, else 5."""
-    if len(text.split()) >= LONG_SECTION_WORDS:
-        return MAX_QUESTIONS_LONG_SECTION
-    return MAX_QUESTIONS_SHORT_SECTION
-
-
 def _document_reference(question: dict) -> str | None:
     """The first document-referencing phrase in the question or its options, if any."""
     for field_text in [question["question_text"], *question["options"]]:
@@ -302,10 +292,37 @@ def _shuffle_options(question: dict) -> dict:
     return {**question, "options": options}
 
 
-def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int, text: str) -> SlideResult:
-    """Generate and validate MCQs for a single slide's text.
+AVOID_INSTRUCTION = (
+    "These questions already exist. Write NEW questions that test different facts or ideas, "
+    "or test the same ideas from a different angle. Do not repeat or rephrase them."
+)
 
-    Safe to call from several threads at once with the same client.
+
+def _user_message(text: str, max_questions: int, avoid_questions: list[str] | None) -> str:
+    word_count = len(text.split())
+    plural = "question" if max_questions == 1 else "questions"
+    if not avoid_questions:
+        return f"{text}\n\n[This section is {word_count} words long. Write at most {max_questions} {plural}.]"
+    existing = "\n".join(f"- {question}" for question in avoid_questions)
+    return (
+        f"{text}\n\n[This section is {word_count} words long.\nExisting questions:\n{existing}\n"
+        f"{AVOID_INSTRUCTION} Write at most {max_questions} NEW {plural}.]"
+    )
+
+
+def generate_questions_for_slide(
+    client: anthropic.Anthropic,
+    slide_number: int,
+    text: str,
+    max_questions: int,
+    avoid_questions: list[str] | None = None,
+) -> SlideResult:
+    """Generate and validate up to `max_questions` MCQs for a single slide's text.
+
+    With `avoid_questions` (questions already in the deck, and in a top-up
+    round the ones already generated), the model is shown those question
+    texts and asked for new ones only. Safe to call from several
+    threads at once with the same client.
 
     Returns a SlideResult. On SUCCEEDED, .questions holds the validated
     question dicts, each tagged with "slide_number". Every other status
@@ -322,8 +339,7 @@ def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int,
         logger.info("Slide %d: skipped (too little content to quiz on).", slide_number)
         return SlideResult(SKIPPED_SHORT)
 
-    word_count = len(text.split())
-    max_questions = max_questions_for_section(text)
+    content = _user_message(text, max_questions, avoid_questions)
 
     attempt = 0
     api_calls = 0
@@ -335,13 +351,7 @@ def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int,
                 model=MODEL,
                 max_tokens=MAX_OUTPUT_TOKENS,
                 system=SYSTEM_PROMPT,
-                messages=[{
-                    "role": "user",
-                    "content": (
-                        f"{text}\n\n[This section is {word_count} words long. "
-                        f"Write at most {max_questions} questions.]"
-                    ),
-                }],
+                messages=[{"role": "user", "content": content}],
                 output_config={
                     "effort": "medium",
                     "format": {"type": "json_schema", "schema": QUESTIONS_SCHEMA},
@@ -416,7 +426,8 @@ def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int,
         else:
             kept_questions.append(question)
 
-    # Per-section cap: keep the first valid ones, in the model's order.
+    # Per-section limit (this section's allocation): keep the first valid
+    # ones, in the model's order.
     if len(kept_questions) > max_questions:
         logger.info(
             "Slide %d: model returned %d usable questions; keeping the first %d.",

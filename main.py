@@ -10,7 +10,7 @@ import time
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from parsers.docx_parser import parse_docx
@@ -20,9 +20,20 @@ from parsers.pptx_parser import parse_pptx
 from utils.concurrency import MAX_CONCURRENT_AI_CALLS, run_in_order
 from utils.image_understanding import process_sections
 from utils.legacy_converter import convert_legacy_office
+from utils.question_allocation import (
+    DEFAULT_TARGET_COUNT,
+    MAX_AVOID_QUESTIONS,
+    MAX_TARGET_COUNT,
+    avoid_for_section,
+    distribute,
+    is_near_duplicate,
+    matches_any,
+    section_capacity,
+)
 from utils.question_generator import (
     REFUSED,
     SKIPPED_SHORT,
+    SUCCEEDED,
     TRANSIENT_FAILURE,
     AIServiceUnavailableError,
     generate_questions_for_slide,
@@ -32,10 +43,6 @@ from utils.question_generator import (
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-# Hard cap on questions per /generate-questions request. Once reached, no
-# further sections are sent to the model, so a long document can't run up cost.
-MAX_QUESTIONS_PER_REQUEST = 40
 
 app = FastAPI(title="Slide Parser Service")
 
@@ -190,11 +197,22 @@ class SlideIn(BaseModel):
     text: str
 
 
+class AvoidQuestionIn(BaseModel):
+    question_text: str
+    slide_number: int | None = None
+
+
 class ParsedFileIn(BaseModel):
     filename: str
     file_type: str
     slide_count: int
     slides: list[SlideIn]
+    # How many questions to generate in total (fewer if the content can't
+    # support that many). MAX_TARGET_COUNT is the hard limit per request.
+    target_count: int = Field(DEFAULT_TARGET_COUNT, ge=1, le=MAX_TARGET_COUNT)
+    # Questions already in the deck, to regenerate different ones: plain
+    # strings, or {"question_text", "slide_number"} objects (both may be mixed).
+    avoid_questions: list[str | AvoidQuestionIn] | None = Field(None, max_length=MAX_AVOID_QUESTIONS)
 
 
 class GeneratedQuestionOut(BaseModel):
@@ -210,6 +228,8 @@ class GenerateQuestionsResponse(BaseModel):
     filename: str
     total_questions_generated: int
     questions: list[GeneratedQuestionOut]
+    requested_count: int
+    content_limited: bool  # true when fewer than requested_count were generated
 
 
 def _ai_unavailable_response() -> JSONResponse:
@@ -232,55 +252,87 @@ def generate_questions(parsed: ParsedFileIn):
         raise HTTPException(status_code=500, detail=str(exc))
 
     started = time.perf_counter()
-    all_questions: list[dict] = []
-    statuses: list[str] = []
-    api_calls = 0
-    outcome = "200"
+    target = parsed.target_count
     slides = parsed.slides
-    try:
-        # Sections are processed in batches of up to MAX_CONCURRENT_AI_CALLS
-        # sections that need a Claude call (too-short sections ride along
-        # free). Each batch runs concurrently; results are merged in section
-        # order, and no new batch starts once the question cap is reached.
-        next_index = 0
-        while next_index < len(slides):
-            if len(all_questions) >= MAX_QUESTIONS_PER_REQUEST:
+    word_counts = [len(slide.text.split()) for slide in slides]
+
+    # Questions already in the deck: shown to the model (per section) and
+    # used to drop generated questions that repeat them.
+    avoid: list[tuple[str, int | None]] = []
+    for item in parsed.avoid_questions or []:
+        text, number = (item, None) if isinstance(item, str) else (item.question_text, item.slide_number)
+        if text.strip():
+            avoid.append((text.strip(), number))
+    avoid_texts = [text for text, _ in avoid]
+    avoid_in_prompt = [avoid_for_section(slide.text, slide.slide_number, avoid) for slide in slides]
+    if avoid:
+        logger.info("Avoiding %d existing question(s) from the deck.", len(avoid))
+
+    def drop_avoided(i: int, questions: list[dict]) -> list[dict]:
+        kept = []
+        for question in questions:
+            if matches_any(question["question_text"], avoid_texts):
                 logger.info(
-                    "Reached the cap of %d questions; not sending the remaining %d section(s) "
-                    "(from slide %d) to the model.",
-                    MAX_QUESTIONS_PER_REQUEST, len(slides) - next_index, slides[next_index].slide_number,
+                    "Slide %d: dropped question repeating one already in the deck: %s",
+                    slides[i].slide_number, question["question_text"],
                 )
-                break
+            else:
+                kept.append(question)
+        return kept
 
-            batch = []
-            needs_call = 0
-            while next_index < len(slides) and needs_call < MAX_CONCURRENT_AI_CALLS:
-                slide = slides[next_index]
-                batch.append(slide)
-                next_index += 1
-                needs_call += not should_skip_slide(slide.text)
+    # 1. Allocate target_count across usable sections, in proportion to their
+    #    length and within each section's capacity (1 question per 50 words,
+    #    1..8). Too-short sections get nothing and are never sent.
+    capacities = [
+        0 if should_skip_slide(slide.text) else section_capacity(words)
+        for slide, words in zip(slides, word_counts)
+    ]
+    for slide, capacity in zip(slides, capacities):
+        if capacity == 0:
+            logger.info("Slide %d: skipped (too little content to quiz on).", slide.slide_number)
+    allocation = distribute(target, word_counts, capacities)
+    total_capacity = sum(capacities)
+    usable = sum(1 for capacity in capacities if capacity)
+    logger.info(
+        "Allocating %d question(s) over %d usable section(s), content capacity %d: %s",
+        target, usable, total_capacity,
+        ", ".join(f"slide {s.slide_number}={a}/{c}" for s, a, c in zip(slides, allocation, capacities) if c),
+    )
 
-            # Per-slide Claude API errors, invalid JSON, and schema-validation
-            # failures are logged and treated as "no questions for this slide"
-            # so one bad slide can't sink the batch. Account-level errors
-            # raise, cancelling the batch's pending calls.
-            results = run_in_order(
-                lambda s: generate_questions_for_slide(client, s.slide_number, s.text),
-                batch,
-                MAX_CONCURRENT_AI_CALLS,
-            )
-            for result in results:
-                statuses.append(result.status)
-                api_calls += result.api_calls
-                remaining = MAX_QUESTIONS_PER_REQUEST - len(all_questions)
-                all_questions.extend(result.questions[:remaining])
+    per_section: dict[int, list[dict]] = {i: [] for i in range(len(slides))}
+    statuses: dict[int, str] = {}
+    # Sections whose first answer had questions (before repeats were dropped):
+    # those can be topped up; an empty answer means nothing teachable.
+    answered: set[int] = set()
+    api_calls = topup_calls = 0
+    outcome = "200"
+    try:
+        # 2. First pass: every section with an allocation, MAX_CONCURRENT_AI_CALLS
+        #    at a time. Per-slide API errors, invalid JSON and schema failures
+        #    are logged and give "no questions for this slide"; account-level
+        #    errors raise, cancelling pending calls.
+        first_pass = [i for i in range(len(slides)) if allocation[i] > 0]
+        results = run_in_order(
+            lambda i: generate_questions_for_slide(
+                client, slides[i].slide_number, slides[i].text, allocation[i],
+                avoid_questions=avoid_in_prompt[i] or None,
+            ),
+            first_pass,
+            MAX_CONCURRENT_AI_CALLS,
+        )
+        for i, result in zip(first_pass, results):
+            statuses[i] = result.status
+            api_calls += result.api_calls
+            if result.questions:
+                answered.add(i)
+            per_section[i] = drop_avoided(i, result.questions)
 
-        # Slides too short to send, or refused by the model, aren't failures. If
-        # every other slide failed transiently (connection, timeout, overload,
-        # rate limit, 5xx) after retries, the AI is effectively down: report that
-        # instead of a 200 with zero questions that looks like "no content".
-        attempted = [s for s in statuses if s not in (SKIPPED_SHORT, REFUSED)]
-        if attempted and all(s == TRANSIENT_FAILURE for s in attempted):
+        # Refused slides aren't failures. If every other slide sent to Claude
+        # failed transiently (connection, timeout, overload, rate limit, 5xx)
+        # after retries, the AI is effectively down: report that instead of a
+        # 200 with zero questions that looks like "no content".
+        attempted = [status for status in statuses.values() if status not in (SKIPPED_SHORT, REFUSED)]
+        if attempted and all(status == TRANSIENT_FAILURE for status in attempted):
             logger.error(
                 "AI question generation unavailable: all %d slide(s) sent to Claude failed "
                 "with transient errors after retries.",
@@ -288,6 +340,47 @@ def generate_questions(parsed: ParsedFileIn):
             )
             outcome = "503 (all transient failures)"
             return _ai_unavailable_response()
+
+        # 3. One top-up round if short of the target: sections that produced
+        #    questions but are below capacity are asked for NEW questions
+        #    (shown their existing ones and the deck's), the shortfall split
+        #    the same way.
+        total = sum(len(questions) for questions in per_section.values())
+        if total < target:
+            headroom = [
+                capacities[i] - len(per_section[i])
+                if statuses.get(i) == SUCCEEDED and i in answered else 0
+                for i in range(len(slides))
+            ]
+            topup = distribute(target - total, word_counts, headroom)
+            topup_sections = [i for i in range(len(slides)) if topup[i] > 0]
+            if topup_sections:
+                logger.info(
+                    "Top-up round: %d of %d question(s) so far; asking for %d more from %s.",
+                    total, target, target - total,
+                    ", ".join(f"slide {slides[i].slide_number}={topup[i]}" for i in topup_sections),
+                )
+                results = run_in_order(
+                    lambda i: generate_questions_for_slide(
+                        client, slides[i].slide_number, slides[i].text, topup[i],
+                        avoid_questions=[q["question_text"] for q in per_section[i]] + avoid_in_prompt[i],
+                    ),
+                    topup_sections,
+                    MAX_CONCURRENT_AI_CALLS,
+                )
+                accepted = [q for questions in per_section.values() for q in questions]
+                for i, result in zip(topup_sections, results):
+                    api_calls += result.api_calls
+                    topup_calls += result.api_calls
+                    for question in drop_avoided(i, result.questions):
+                        if is_near_duplicate(question, accepted):
+                            logger.info(
+                                "Slide %d: dropped top-up question as a near-duplicate: %s",
+                                slides[i].slide_number, question["question_text"],
+                            )
+                            continue
+                        per_section[i].append(question)
+                        accepted.append(question)
     except AIServiceUnavailableError as exc:
         # Account-level failure (quota exhausted, bad key): every remaining
         # slide would fail the same way, so stop and report the outage
@@ -297,13 +390,27 @@ def generate_questions(parsed: ParsedFileIn):
         return _ai_unavailable_response()
     finally:
         logger.info(
-            "generate-questions: %d sections, %d processed, %d calls, %d questions, %.1fs total, %s",
-            len(slides), len(statuses), api_calls, len(all_questions),
+            "generate-questions: %d sections, %d usable, target %d, %d calls (%d top-up), "
+            "%d questions, %.1fs total, %s",
+            len(slides), usable, target, api_calls, topup_calls,
+            sum(len(questions) for questions in per_section.values()),
             time.perf_counter() - started, outcome,
+        )
+
+    # Section order, first-pass questions before top-up ones; never above target.
+    all_questions = [q for i in range(len(slides)) for q in per_section[i]][:target]
+    content_limited = len(all_questions) < target
+    if content_limited:
+        logger.info(
+            "Requested %d, generated %d: content capacity %d over %d usable section(s)%s.",
+            target, len(all_questions), total_capacity, usable,
+            f", {len(avoid)} existing question(s) avoided" if avoid else "",
         )
 
     return GenerateQuestionsResponse(
         filename=parsed.filename,
         total_questions_generated=len(all_questions),
         questions=all_questions,
+        requested_count=target,
+        content_limited=content_limited,
     )

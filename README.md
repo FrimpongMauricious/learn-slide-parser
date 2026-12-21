@@ -169,9 +169,19 @@ multiple-choice questions per slide using the Claude API (`claude-haiku-5-5`):
   "slides": [
     { "slide_number": 1, "text": "Introduction to Databases" },
     { "slide_number": 2, "text": "A database is an organized collection of data..." }
-  ]
+  ],
+  "target_count": 20
 }
 ```
+
+`target_count` is optional (integer 1–50, default 20; anything else is a `422`). It is
+the total number of questions to generate across the whole file.
+
+`avoid_questions` is optional: up to 200 questions already in the deck, to regenerate
+different ones. Each item is a string, or `{"question_text": "...", "slide_number": 3}`
+(both forms can be mixed). Tagged questions are shown only in their slide's prompt;
+untagged ones are shown in every prompt (the 30 most relevant per slide). Generated
+questions whose text overlaps an avoid question by more than 80% are dropped.
 
 Returns:
 
@@ -193,15 +203,22 @@ Returns:
       "difficulty": "easy",
       "topic_tag": "Databases"
     }
-  ]
+  ],
+  "requested_count": 20,
+  "content_limited": true
 }
 ```
 
 Notes:
 
 - Slides with very little text (title slides, "THANK YOU" slides, etc. — fewer than
-  ~15 words) are skipped rather than forced into a low-quality question, so
-  `total_questions_generated` may be less than `slide_count * 3`.
+  ~15 words) are skipped rather than forced into a low-quality question.
+- `target_count` is split across the remaining slides in proportion to their length.
+  Each slide can hold at most one question per 50 words (minimum 1, maximum 8). If
+  the first pass comes up short, one top-up round asks the slides with room left for
+  new questions (near-duplicates are dropped). The result never exceeds `target_count`.
+- `content_limited` is `true` when fewer than `requested_count` questions came back,
+  usually because the file doesn't have enough content.
 - If a slide's AI response isn't valid JSON, doesn't have exactly 4 options, or the
   `correct_answer` doesn't match one of them, that slide's questions are dropped and
   a warning is logged — it does not fail the whole request.

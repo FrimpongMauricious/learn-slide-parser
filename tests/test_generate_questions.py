@@ -124,13 +124,15 @@ class InFlight:
                 self.current -= 1
 
 
-def _post(texts):
+def _post(texts, target_count=None):
     payload = {
         "filename": "lecture.pptx",
         "file_type": "pptx",
         "slide_count": len(texts),
         "slides": [{"slide_number": i, "text": t} for i, t in enumerate(texts, start=1)],
     }
+    if target_count is not None:
+        payload["target_count"] = target_count
     return TestClient(main.app).post("/generate-questions", json=payload)
 
 
@@ -165,6 +167,8 @@ def test_all_slides_too_short_returns_200_with_zero_questions(api):
         "filename": "lecture.pptx",
         "total_questions_generated": 0,
         "questions": [],
+        "requested_count": 20,
+        "content_limited": True,
     }
     api.messages.create.assert_not_called()
 
@@ -257,7 +261,7 @@ def test_empty_result_logs_the_model_reason(api, caplog):
 
 # --- caps and document-reference filter ---------------------------------
 
-LONG_SECTION_TEXT = "word " * 200   # exactly LONG_SECTION_WORDS
+LONG_SECTION_TEXT = "word " * 200   # capacity 4
 
 
 def _q(n, question_text=None, options=None):
@@ -273,39 +277,23 @@ def _texts(response):
     return [q["question_text"] for q in response.json()["questions"]]
 
 
-def test_short_section_is_capped_at_3_keeping_model_order(api):
-    api.messages.create.return_value = _ok_response([_q(i) for i in range(1, 6)])
-
-    response = _post([LONG_TEXT])  # 20 words
-
-    assert _texts(response) == ["Q1?", "Q2?", "Q3?"]
-    assert "Write at most 3 questions." in api.messages.create.call_args.kwargs["messages"][0]["content"]
-
-
-def test_long_section_is_capped_at_5_keeping_model_order(api):
+def test_section_is_limited_to_its_allocation_keeping_model_order(api):
     api.messages.create.return_value = _ok_response([_q(i) for i in range(1, 8)])
 
-    response = _post([LONG_SECTION_TEXT])  # 200 words
+    response = _post([LONG_SECTION_TEXT])  # 200 words: capacity 4, so allocation 4 of 20
 
-    assert _texts(response) == ["Q1?", "Q2?", "Q3?", "Q4?", "Q5?"]
-    assert "Write at most 5 questions." in api.messages.create.call_args.kwargs["messages"][0]["content"]
+    assert _texts(response) == ["Q1?", "Q2?", "Q3?", "Q4?"]
+    assert "Write at most 4 questions." in api.messages.create.call_args.kwargs["messages"][0]["content"]
+    assert api.messages.create.call_count == 1  # at capacity: no top-up round
 
 
-def test_total_cap_of_40_stops_sending_further_sections(api, caplog):
-    api.messages.create.return_value = _ok_response([_q(i) for i in range(1, 4)])  # 3 per section
+def test_short_section_gets_one_question(api):
+    api.messages.create.return_value = _ok_response([_q(i) for i in range(1, 6)])
 
-    with caplog.at_level("INFO", logger="main"):
-        response = _post([LONG_TEXT] * 20)
+    response = _post([LONG_TEXT])  # 20 words: capacity 1
 
-    assert response.status_code == 200
-    body = response.json()
-    assert body["total_questions_generated"] == main.MAX_QUESTIONS_PER_REQUEST == 40
-    assert len(body["questions"]) == 40
-    # Batches of 5 sections: 1-5 (15), 6-10 (30), 11-15 (45 -> trimmed to 40).
-    # Sections 16-20 are never sent.
-    assert api.messages.create.call_count == 15
-    assert [q["slide_number"] for q in body["questions"]][-1] == 14
-    assert any("Reached the cap of 40 questions" in r.getMessage() for r in caplog.records)
+    assert _texts(response) == ["Q1?"]
+    assert "Write at most 1 question.]" in api.messages.create.call_args.kwargs["messages"][0]["content"]
 
 
 def test_questions_referring_to_the_document_are_dropped_and_logged(api, caplog):
@@ -331,7 +319,7 @@ def test_filter_runs_before_the_cap(api):
         _q(3), _q(4), _q(5),
     ])
 
-    response = _post([LONG_TEXT])
+    response = _post(["word " * 150])  # capacity 3, allocation 3
 
     assert _texts(response) == ["Q3?", "Q4?", "Q5?"]
 
@@ -344,11 +332,12 @@ def _numbered_questions(n):
 
 def test_sections_run_concurrently_but_questions_stay_in_section_order(api):
     behaviours = {n: _numbered_questions(n) for n in range(1, 13)}
-    # Earlier sections answer slower, so they finish last within each batch.
+    # Earlier sections answer slower, so they finish last.
     tracker = InFlight(_by_section(behaviours), delay=lambda kw: 0.05 * (13 - int(kw["messages"][0]["content"].split()[0][7:])) / 12)
     api.messages.create.side_effect = tracker
 
-    response = _post([_section_text(n) for n in range(1, 13)] + [SHORT_TEXT])
+    # 100-word sections: capacity 2 each; target 24 = 2 per section, no top-up.
+    response = _post([_section_text(n, "word " * 100) for n in range(1, 13)] + [SHORT_TEXT], target_count=24)
 
     assert response.status_code == 200
     assert _texts(response) == [f"S{n}Q{q}?" for n in range(1, 13) for q in (1, 2)]
@@ -356,24 +345,7 @@ def test_sections_run_concurrently_but_questions_stay_in_section_order(api):
     assert 1 < tracker.peak <= main.MAX_CONCURRENT_AI_CALLS == 5
 
 
-def test_total_cap_under_concurrency_with_uneven_latency(api):
-    # 4 questions per section from a 200+ word section (cap 5), random-ish latency.
-    long_text = "word " * 200
-    behaviours = {n: _ok_response([_q(i, question_text=f"S{n}Q{i}?") for i in range(1, 5)]) for n in range(1, 21)}
-    tracker = InFlight(_by_section(behaviours), delay=lambda kw: (hash(kw["messages"][0]["content"][:9]) % 5) / 100)
-    api.messages.create.side_effect = tracker
-
-    response = _post([_section_text(n, long_text) for n in range(1, 21)])
-
-    body = response.json()
-    assert body["total_questions_generated"] == 40
-    # Batches: 1-5 (20), 6-10 (40) -> cap reached exactly; sections 11-20 never sent.
-    assert api.messages.create.call_count == 10
-    assert _texts(response) == [f"S{n}Q{i}?" for n in range(1, 11) for i in range(1, 5)]
-    assert tracker.peak <= 5
-
-
-def test_account_level_error_aborts_and_cancels_later_batches(api):
+def test_account_level_error_aborts_and_cancels_pending_calls(api):
     behaviours = {n: _numbered_questions(n) for n in range(1, 16)}
     behaviours[2] = _auth_error()
     tracker = InFlight(_by_section(behaviours), delay=lambda kw: 0.0 if "section2 " in kw["messages"][0]["content"] else 0.3)
@@ -385,7 +357,7 @@ def test_account_level_error_aborts_and_cancels_later_batches(api):
 
     assert response.status_code == 503
     assert response.json() == AI_UNAVAILABLE
-    # Only the first batch was ever launched; batches 2 and 3 never started.
+    # Only the first 5 calls were ever started; the other 10 sections never were.
     assert api.messages.create.call_count <= 5
     # Returned without waiting for the in-flight 0.3 s calls of the first batch.
     assert elapsed < 0.3
@@ -406,5 +378,5 @@ def test_summary_line_is_logged(api, caplog):
         _post([LONG_TEXT, LONG_TEXT, SHORT_TEXT])
     summary = [r.getMessage() for r in caplog.records if r.getMessage().startswith("generate-questions:")]
     assert len(summary) == 1
-    assert summary[0].startswith("generate-questions: 3 sections, 3 processed, 2 calls, 2 questions, ")
+    assert summary[0].startswith("generate-questions: 3 sections, 2 usable, target 20, 2 calls (0 top-up), 2 questions, ")
     assert summary[0].endswith("s total, 200")
