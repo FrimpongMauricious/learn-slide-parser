@@ -1,22 +1,41 @@
-"""Extracts per-slide text from PPTX files using python-pptx."""
+"""Extracts per-slide text and pictures from PPTX files using python-pptx.
+
+Returns sections for utils.image_understanding.process_sections, with text
+paragraphs and pictures in shape order.
+"""
 from pptx import Presentation
+
+from utils.image_understanding import ImageRef
+
+
+def _picture_blob(shape) -> bytes | None:
+    """The image bytes of a picture shape (incl. picture placeholders), else None."""
+    try:
+        return shape.image.blob
+    except (AttributeError, ValueError, KeyError):
+        return None
 
 
 def parse_pptx(file_path: str) -> list[dict]:
-    """Return a list of {slide_number, text} dicts, one per slide, in order."""
+    """Return a list of {slide_number, parts} dicts, one per slide, in order."""
     presentation = Presentation(file_path)
-    slides = []
+    sections = []
 
     for index, slide in enumerate(presentation.slides, start=1):
-        texts = []
+        parts: list = []
+        picture_number = 0
         for shape in slide.shapes:
-            if not shape.has_text_frame:
+            if shape.has_text_frame:
+                for paragraph in shape.text_frame.paragraphs:
+                    paragraph_text = "".join(run.text for run in paragraph.runs)
+                    if paragraph_text:
+                        parts.append(paragraph_text)
                 continue
-            for paragraph in shape.text_frame.paragraphs:
-                paragraph_text = "".join(run.text for run in paragraph.runs)
-                if paragraph_text:
-                    texts.append(paragraph_text)
+            blob = _picture_blob(shape)
+            if blob:
+                picture_number += 1
+                parts.append(ImageRef(blob, source=f"slide {index} picture {picture_number}"))
 
-        slides.append({"slide_number": index, "text": "\n".join(texts)})
+        sections.append({"slide_number": index, "parts": parts})
 
-    return slides
+    return sections

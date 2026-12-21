@@ -44,7 +44,7 @@ MAX_QUESTIONS_LONG_SECTION = 5    # sections of LONG_SECTION_WORDS words or more
 DOCUMENT_REFERENCE_PHRASES = (
     "the slide", "the slides", "the notes", "the text", "the document",
     "the diagram", "the figure", "the flowchart", "the passage", "the lecture",
-    "the above", "this section", "mentioned in",
+    "the above", "this section", "mentioned in", "the image", "the images",
 )
 _DOCUMENT_REFERENCE_RE = re.compile(
     r"\b(?:" + "|".join(re.escape(p) for p in DOCUMENT_REFERENCE_PHRASES) + r")\b",
@@ -88,7 +88,9 @@ Never write questions about:
 - Labels of figures, flowcharts or diagrams.
 - People's names, dates or years, references or citations.
 
-Every question must make sense on its own, in both the question and its options. Never write "the slide", "the slides", "the notes", "the text", "the document", "the diagram", "the figure", "the flowchart", "the passage", "the lecture", "the above", "this section" or "mentioned in"; ask about the subject directly.
+Figures: a section may contain descriptions of its figures, written as "[Figure: ...]". You may write questions about what a figure description explains (relationships, steps, trends, comparisons), asked as questions about the subject itself.
+
+Every question must make sense on its own, in both the question and its options. Never write "the slide", "the slides", "the notes", "the text", "the document", "the diagram", "the figure", "the image", "the images", "the flowchart", "the passage", "the lecture", "the above", "this section" or "mentioned in"; ask about the subject directly.
 
 Answer options:
 - Exactly 4 options, exactly one of them correct. "correct_answer" must exactly match one option string.
@@ -151,6 +153,7 @@ FAILED = "failed"                        # other API error, truncation, invalid 
 class SlideResult:
     status: str
     questions: list[dict] = field(default_factory=list)
+    api_calls: int = 0  # Claude requests made for this slide, retries included
 
 
 def get_ai_client() -> anthropic.Anthropic:
@@ -302,6 +305,8 @@ def _shuffle_options(question: dict) -> dict:
 def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int, text: str) -> SlideResult:
     """Generate and validate MCQs for a single slide's text.
 
+    Safe to call from several threads at once with the same client.
+
     Returns a SlideResult. On SUCCEEDED, .questions holds the validated
     question dicts, each tagged with "slide_number". Every other status
     (skipped for too little content, refused, transient or other API failure,
@@ -321,7 +326,10 @@ def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int,
     max_questions = max_questions_for_section(text)
 
     attempt = 0
+    api_calls = 0
     while True:
+        api_calls += 1
+        started = time.perf_counter()
         try:
             response = client.messages.create(
                 model=MODEL,
@@ -339,8 +347,15 @@ def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int,
                     "format": {"type": "json_schema", "schema": QUESTIONS_SCHEMA},
                 },
             )
+            logger.info(
+                "Slide %d: Claude call %d took %.2fs.", slide_number, api_calls, time.perf_counter() - started
+            )
             break
         except anthropic.APIError as exc:
+            logger.info(
+                "Slide %d: Claude call %d failed after %.2fs.",
+                slide_number, api_calls, time.perf_counter() - started,
+            )
             if _is_account_level_error(exc):
                 # Same failure for every slide: don't retry, don't continue.
                 raise AIServiceUnavailableError(
@@ -367,14 +382,14 @@ def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int,
                 # request, etc.) so a single slide's failure can't take down
                 # the rest of the batch.
                 logger.warning("Slide %d: Claude API error, skipping this slide. %s", slide_number, exc)
-            return SlideResult(TRANSIENT_FAILURE if transient else FAILED)
+            return SlideResult(TRANSIENT_FAILURE if transient else FAILED, api_calls=api_calls)
 
     if response.stop_reason == "refusal":
         logger.warning("Slide %d: model declined this slide, skipping it.", slide_number)
-        return SlideResult(REFUSED)
+        return SlideResult(REFUSED, api_calls=api_calls)
     if response.stop_reason == "max_tokens":
         logger.warning("Slide %d: response hit max_tokens, skipping this slide.", slide_number)
-        return SlideResult(FAILED)
+        return SlideResult(FAILED, api_calls=api_calls)
 
     raw_content = next((block.text for block in response.content if block.type == "text"), None)
 
@@ -382,12 +397,12 @@ def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int,
         parsed = json.loads(raw_content)
     except (json.JSONDecodeError, TypeError) as exc:
         logger.warning("Slide %d: AI response was not valid JSON, skipping this slide. %s", slide_number, exc)
-        return SlideResult(FAILED)
+        return SlideResult(FAILED, api_calls=api_calls)
 
     validated_questions = _validate_response(parsed)
     if validated_questions is None:
         logger.warning("Slide %d: AI response failed schema validation, skipping this slide.", slide_number)
-        return SlideResult(FAILED)
+        return SlideResult(FAILED, api_calls=api_calls)
 
     # Drop questions that refer to the document rather than the subject.
     kept_questions = []
@@ -422,4 +437,5 @@ def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int,
             {**_shuffle_options(question), "slide_number": slide_number}
             for question in kept_questions
         ],
+        api_calls=api_calls,
     )

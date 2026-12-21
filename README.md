@@ -28,8 +28,9 @@ reflects the resolved modern type (`pptx`/`docx`), not `ppt`/`doc`.
 - **LibreOffice** installed as a system dependency (required for legacy `.ppt`/`.doc`
   support — it's invoked via `subprocess` as an external program, not a Python package,
   so `pip install` alone will not make it available).
-- A **Claude API key** (required for `POST /generate-questions` only — the other
-  endpoints work without one).
+- A **Claude API key** (required for `POST /generate-questions`, and used by
+  `POST /parse` to describe diagrams and charts; without one, `/parse` still works
+  but skips figure descriptions).
 
 ### Installing Tesseract OCR
 
@@ -128,14 +129,31 @@ Accepts a single file upload (`multipart/form-data`, field name `file`) and retu
   "file_type": "pptx",
   "slide_count": 12,
   "slides": [
-    { "slide_number": 1, "text": "Introduction to Databases" },
-    { "slide_number": 2, "text": "..." }
+    { "slide_number": 1, "text": "Introduction to Databases", "figures_described": 0, "ocr_used": false },
+    { "slide_number": 2, "text": "...\n[Figure: ...]", "figures_described": 1, "ocr_used": false }
   ]
 }
 ```
 
+Images inside the file are read too (PDF page images, and whole pages with under 15
+words rendered at 150 dpi; PPTX pictures; DOCX body images, in document order):
+
+- Images under 150 px on a side, under 2 KB, or repeated 3+ times in the file (logos)
+  are skipped.
+- An image with 80+ OCR words contributes its OCR text (`ocr_used: true`). Rendered
+  scan pages with fewer words also keep their OCR text unless over 60% of their ink
+  is outside the text (a diagram or chart). Embedded images with 40+ words and under
+  35% of their ink outside the text (e.g. a screenshot of a paragraph) use OCR too.
+- Other images are described by Claude (`claude-haiku-5-5`) and appended as
+  `[Figure: ...]` (`figures_described` counts them). At most 10 descriptions per file;
+  images are downscaled to 1024 px on the longest side first.
+- If an image isn't described (cap reached, call failed, no key, no educational
+  content), its OCR text is kept, so OCR text is never lost.
+
 - **400** — unsupported file type (message lists the supported types).
 - **422** — the file could not be parsed (corrupted file, OCR failure, etc.).
+- **503** `AI_UNAVAILABLE` — account-level Claude error while describing images
+  (invalid key, billing, model not found).
 
 ### `POST /generate-questions`
 

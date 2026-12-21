@@ -6,15 +6,19 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from parsers.docx_parser import parse_docx
 from parsers.image_parser import parse_image
 from parsers.pdf_parser import parse_pdf
 from parsers.pptx_parser import parse_pptx
+from utils.concurrency import MAX_CONCURRENT_AI_CALLS, run_in_order
+from utils.image_understanding import process_sections
 from utils.legacy_converter import convert_legacy_office
 from utils.question_generator import (
     REFUSED,
@@ -23,6 +27,7 @@ from utils.question_generator import (
     AIServiceUnavailableError,
     generate_questions_for_slide,
     get_ai_client,
+    should_skip_slide,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -119,6 +124,10 @@ async def parse(file: UploadFile = File(...)):
     # Persist the upload (and, for legacy formats, its converted copy) inside
     # a dedicated temp directory so libraries that need a real filesystem
     # path (python-pptx, fitz, python-docx, Pillow, LibreOffice) can open it.
+    started = time.perf_counter()
+    stats: dict = {}
+    slides: list[dict] = []
+    outcome = "error"
     tmp_dir = tempfile.mkdtemp(prefix="slide_parser_")
     try:
         contents = await file.read()
@@ -131,16 +140,34 @@ async def parse(file: UploadFile = File(...)):
         else:
             parse_path = upload_path
 
-        slides = parser(parse_path)
+        # Parsing, OCR and image-description calls are blocking; run them off
+        # the event loop.
+        slides = await run_in_threadpool(lambda: process_sections(parser(parse_path), stats))
+        outcome = "200"
     except HTTPException:
         raise
+    except AIServiceUnavailableError as exc:
+        # Account-level failure while describing images (bad key, billing,
+        # model not found): same 503 as /generate-questions.
+        logger.error("AI image description unavailable: %s", exc)
+        outcome = "503"
+        return _ai_unavailable_response()
     except Exception as exc:
+        outcome = "422"
         raise HTTPException(
             status_code=422,
             detail=f"Failed to parse file '{file.filename}': {exc}",
         )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        logger.info(
+            "parse: %s, %d sections, %d images (%d skipped, %d OCR, %d vision calls), "
+            "OCR %.1fs, vision %.1fs, %.1fs total, %s",
+            file_type, len(slides), stats.get("images", 0), stats.get("images_skipped", 0),
+            stats.get("images_ocr", 0), stats.get("vision_calls", 0),
+            stats.get("ocr_seconds", 0.0), stats.get("vision_seconds", 0.0),
+            time.perf_counter() - started, outcome,
+        )
 
     return JSONResponse(
         {
@@ -204,43 +231,76 @@ def generate_questions(parsed: ParsedFileIn):
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
+    started = time.perf_counter()
     all_questions: list[dict] = []
     statuses: list[str] = []
+    api_calls = 0
+    outcome = "200"
+    slides = parsed.slides
     try:
-        for index, slide in enumerate(parsed.slides):
+        # Sections are processed in batches of up to MAX_CONCURRENT_AI_CALLS
+        # sections that need a Claude call (too-short sections ride along
+        # free). Each batch runs concurrently; results are merged in section
+        # order, and no new batch starts once the question cap is reached.
+        next_index = 0
+        while next_index < len(slides):
             if len(all_questions) >= MAX_QUESTIONS_PER_REQUEST:
                 logger.info(
                     "Reached the cap of %d questions; not sending the remaining %d section(s) "
                     "(from slide %d) to the model.",
-                    MAX_QUESTIONS_PER_REQUEST, len(parsed.slides) - index, slide.slide_number,
+                    MAX_QUESTIONS_PER_REQUEST, len(slides) - next_index, slides[next_index].slide_number,
                 )
                 break
+
+            batch = []
+            needs_call = 0
+            while next_index < len(slides) and needs_call < MAX_CONCURRENT_AI_CALLS:
+                slide = slides[next_index]
+                batch.append(slide)
+                next_index += 1
+                needs_call += not should_skip_slide(slide.text)
+
             # Per-slide Claude API errors, invalid JSON, and schema-validation
             # failures are logged and treated as "no questions for this slide"
-            # so one bad slide can't sink the batch.
-            result = generate_questions_for_slide(client, slide.slide_number, slide.text)
-            statuses.append(result.status)
-            remaining = MAX_QUESTIONS_PER_REQUEST - len(all_questions)
-            all_questions.extend(result.questions[:remaining])
+            # so one bad slide can't sink the batch. Account-level errors
+            # raise, cancelling the batch's pending calls.
+            results = run_in_order(
+                lambda s: generate_questions_for_slide(client, s.slide_number, s.text),
+                batch,
+                MAX_CONCURRENT_AI_CALLS,
+            )
+            for result in results:
+                statuses.append(result.status)
+                api_calls += result.api_calls
+                remaining = MAX_QUESTIONS_PER_REQUEST - len(all_questions)
+                all_questions.extend(result.questions[:remaining])
+
+        # Slides too short to send, or refused by the model, aren't failures. If
+        # every other slide failed transiently (connection, timeout, overload,
+        # rate limit, 5xx) after retries, the AI is effectively down: report that
+        # instead of a 200 with zero questions that looks like "no content".
+        attempted = [s for s in statuses if s not in (SKIPPED_SHORT, REFUSED)]
+        if attempted and all(s == TRANSIENT_FAILURE for s in attempted):
+            logger.error(
+                "AI question generation unavailable: all %d slide(s) sent to Claude failed "
+                "with transient errors after retries.",
+                len(attempted),
+            )
+            outcome = "503 (all transient failures)"
+            return _ai_unavailable_response()
     except AIServiceUnavailableError as exc:
         # Account-level failure (quota exhausted, bad key): every remaining
         # slide would fail the same way, so stop and report the outage
         # instead of returning an empty result that looks like "no content".
         logger.error("AI question generation unavailable: %s", exc)
+        outcome = "503 (account-level error)"
         return _ai_unavailable_response()
-
-    # Slides too short to send, or refused by the model, aren't failures. If
-    # every other slide failed transiently (connection, timeout, overload,
-    # rate limit, 5xx) after retries, the AI is effectively down: report that
-    # instead of a 200 with zero questions that looks like "no content".
-    attempted = [s for s in statuses if s not in (SKIPPED_SHORT, REFUSED)]
-    if attempted and all(s == TRANSIENT_FAILURE for s in attempted):
-        logger.error(
-            "AI question generation unavailable: all %d slide(s) sent to Claude failed "
-            "with transient errors after retries.",
-            len(attempted),
+    finally:
+        logger.info(
+            "generate-questions: %d sections, %d processed, %d calls, %d questions, %.1fs total, %s",
+            len(slides), len(statuses), api_calls, len(all_questions),
+            time.perf_counter() - started, outcome,
         )
-        return _ai_unavailable_response()
 
     return GenerateQuestionsResponse(
         filename=parsed.filename,

@@ -1,11 +1,13 @@
-"""Extracts text from a single image using pytesseract (Tesseract OCR)."""
-import pytesseract
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-from PIL import Image
+"""Wraps a standalone PNG/JPG upload as a single section.
+
+utils.image_understanding.process_sections reads it: OCR text for a page of
+text, otherwise a Claude description (falling back to the OCR text).
+"""
+from utils.image_understanding import ImageRef
 
 
 def parse_image(file_path: str) -> list[dict]:
-    """Return a single-item list of {slide_number, text} for the whole image."""
-    image = Image.open(file_path)
-    text = pytesseract.image_to_string(image)
-    return [{"slide_number": 1, "text": text.strip()}]
+    """Return a single-item list of {slide_number, parts} for the whole image."""
+    with open(file_path, "rb") as image_file:
+        data = image_file.read()
+    return [{"slide_number": 1, "parts": [ImageRef(data, source="uploaded image", standalone=True)]}]
