@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -30,6 +31,25 @@ MAX_OUTPUT_TOKENS = 16000
 # Slides with fewer words than this (title slides, "THANK YOU" slides, etc.)
 # are skipped rather than forced into a question.
 MIN_WORDS_FOR_QUESTIONS = 15
+
+# Per-section question cap, scaled by section length. Enforced in code
+# (the prompt states the same limits, but the model doesn't always obey).
+LONG_SECTION_WORDS = 200
+MAX_QUESTIONS_SHORT_SECTION = 3   # sections under LONG_SECTION_WORDS words
+MAX_QUESTIONS_LONG_SECTION = 5    # sections of LONG_SECTION_WORDS words or more
+
+# Questions that refer to the source document instead of the subject don't
+# make sense on their own, so they're dropped. Word boundaries keep e.g.
+# "the textbook" or "the slider" from matching.
+DOCUMENT_REFERENCE_PHRASES = (
+    "the slide", "the slides", "the notes", "the text", "the document",
+    "the diagram", "the figure", "the flowchart", "the passage", "the lecture",
+    "the above", "this section", "mentioned in",
+)
+_DOCUMENT_REFERENCE_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(p) for p in DOCUMENT_REFERENCE_PHRASES) + r")\b",
+    re.IGNORECASE,
+)
 
 VALID_DIFFICULTIES = {"easy", "medium", "hard"}
 
@@ -52,21 +72,23 @@ MAX_RETRY_DELAY_SECONDS = 8.0
 
 SYSTEM_PROMPT = """You write multiple-choice quiz questions that check whether a student understands the subject matter of a lecture.
 
-You will be given the text extracted from a single lecture slide. Write 0 to 3 questions about the concepts it teaches.
+You will be given the text of one section of a lecture document (a slide or a page).
+
+When to write questions:
+- By default, write questions: 1 to 3 for a section under 200 words, up to 5 for a section of 200 words or more. The user message states the exact limit for each section; never exceed it. Do this for any section that explains a concept, process, definition, algorithm, comparison, cause and effect, or worked example, even if it is short or written as notes.
+- If a section mixes administrative text with real content (for example, an exam question that also explains an algorithm, or a heading followed by an explanation), ignore the administrative part and write questions about the content.
+- Return an empty "questions" list ONLY when the whole section is clearly administrative: a title or cover page, student names and ID numbers, a table of contents, references or bibliography, acknowledgements, a "thank you" page, or nothing but mark allocations. When unsure, write questions.
 
 What to test:
-- Only understanding of the subject itself: concepts, definitions, relationships, cause and effect, processes and their steps, comparisons, and applying an idea to a situation.
-- Every fact a question relies on, and the correct answer itself, must be stated in or directly follow from the slide text. Do not add outside facts, and do not ask about something the text does not say.
+- Understanding of the subject: what things are, how and why they work, how they compare, what happens in a given case, and applying an idea to a new example.
+- The correct answer must be stated in or follow directly from the section's text. Do not rely on outside facts.
 
-What NOT to test (write no question about any of these):
-- Mark allocations, exam or assignment structure, question numbers, submission details.
-- Labels of figures, flowcharts or diagrams; slide titles or headings.
-- Who wrote or said something, people's names, dates or years, references or citations.
-- Anything that only makes sense while looking at the slide.
+Never write questions about:
+- Mark allocations, question numbers, slide or page numbers.
+- Labels of figures, flowcharts or diagrams.
+- People's names, dates or years, references or citations.
 
-Every question must stand on its own for someone who has never seen the slide. Never write "the slide", "the text", "the passage", "the flowchart", "the diagram", "the figure" or "the document"; ask about the subject directly.
-
-If the slide is administrative (title page, agenda or outline, marking scheme, references, thank-you or contact page) or teaches no concept, return {"questions": []}.
+Every question must make sense on its own, in both the question and its options. Never write "the slide", "the slides", "the notes", "the text", "the document", "the diagram", "the figure", "the flowchart", "the passage", "the lecture", "the above", "this section" or "mentioned in"; ask about the subject directly.
 
 Answer options:
 - Exactly 4 options, exactly one of them correct. "correct_answer" must exactly match one option string.
@@ -74,7 +96,9 @@ Answer options:
 - The correct answer must not stand out. It must not usually be the longest, most detailed or most qualified option; vary which option is longest from question to question.
 - No "all of the above" or "none of the above".
 
-Also give each question a "difficulty" of "easy", "medium" or "hard", and a short "topic_tag" naming the subject concept (not the slide title).
+Also give each question a "difficulty" of "easy", "medium" or "hard", and a short "topic_tag" naming the subject concept.
+
+"reason": if "questions" is empty, give one short sentence saying which administrative category the section falls into. If you wrote questions, set "reason" to an empty string.
 """
 
 # Enforced by the API via structured outputs, so the response is always
@@ -97,9 +121,12 @@ QUESTIONS_SCHEMA = {
                 "required": ["question_text", "options", "correct_answer", "difficulty", "topic_tag"],
                 "additionalProperties": False,
             },
-        }
+        },
+        # Filled only when "questions" is empty: why the model saw nothing to
+        # quiz on. Logged, never returned to API clients.
+        "reason": {"type": "string"},
     },
-    "required": ["questions"],
+    "required": ["questions", "reason"],
     "additionalProperties": False,
 }
 
@@ -244,6 +271,22 @@ def _validate_response(parsed: object) -> list[dict] | None:
     return questions
 
 
+def max_questions_for_section(text: str) -> int:
+    """Per-section question cap: 3 under LONG_SECTION_WORDS words, else 5."""
+    if len(text.split()) >= LONG_SECTION_WORDS:
+        return MAX_QUESTIONS_LONG_SECTION
+    return MAX_QUESTIONS_SHORT_SECTION
+
+
+def _document_reference(question: dict) -> str | None:
+    """The first document-referencing phrase in the question or its options, if any."""
+    for field_text in [question["question_text"], *question["options"]]:
+        match = _DOCUMENT_REFERENCE_RE.search(field_text)
+        if match:
+            return match.group(0)
+    return None
+
+
 def _shuffle_options(question: dict) -> dict:
     """Return a copy of the question with its options in random order.
 
@@ -274,6 +317,9 @@ def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int,
         logger.info("Slide %d: skipped (too little content to quiz on).", slide_number)
         return SlideResult(SKIPPED_SHORT)
 
+    word_count = len(text.split())
+    max_questions = max_questions_for_section(text)
+
     attempt = 0
     while True:
         try:
@@ -281,7 +327,13 @@ def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int,
                 model=MODEL,
                 max_tokens=MAX_OUTPUT_TOKENS,
                 system=SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": text}],
+                messages=[{
+                    "role": "user",
+                    "content": (
+                        f"{text}\n\n[This section is {word_count} words long. "
+                        f"Write at most {max_questions} questions.]"
+                    ),
+                }],
                 output_config={
                     "effort": "medium",
                     "format": {"type": "json_schema", "schema": QUESTIONS_SCHEMA},
@@ -337,13 +389,37 @@ def generate_questions_for_slide(client: anthropic.Anthropic, slide_number: int,
         logger.warning("Slide %d: AI response failed schema validation, skipping this slide.", slide_number)
         return SlideResult(FAILED)
 
+    # Drop questions that refer to the document rather than the subject.
+    kept_questions = []
+    for question in validated_questions:
+        phrase = _document_reference(question)
+        if phrase:
+            logger.warning(
+                "Slide %d: dropped question referring to the document (%r): %s",
+                slide_number, phrase, question["question_text"],
+            )
+        else:
+            kept_questions.append(question)
+
+    # Per-section cap: keep the first valid ones, in the model's order.
+    if len(kept_questions) > max_questions:
+        logger.info(
+            "Slide %d: model returned %d usable questions; keeping the first %d.",
+            slide_number, len(kept_questions), max_questions,
+        )
+        kept_questions = kept_questions[:max_questions]
+
     if not validated_questions:
-        logger.info("Slide %d: model found nothing teachable on this slide.", slide_number)
+        reason = parsed.get("reason") if isinstance(parsed.get("reason"), str) else ""
+        logger.info(
+            "Slide %d: model returned no questions. Reason: %s",
+            slide_number, reason.strip() or "(none given)",
+        )
 
     return SlideResult(
         SUCCEEDED,
         [
             {**_shuffle_options(question), "slide_number": slide_number}
-            for question in validated_questions
+            for question in kept_questions
         ],
     )

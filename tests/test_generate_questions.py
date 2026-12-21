@@ -183,3 +183,100 @@ def test_empty_answer_counts_as_success_against_transient_failures(api):
 
     assert response.status_code == 200
     assert response.json()["total_questions_generated"] == 0
+
+
+def test_empty_result_logs_the_model_reason(api, caplog):
+    block = MagicMock()
+    block.type = "text"
+    block.text = json.dumps({"questions": [], "reason": "Cover page with student names and IDs."})
+    empty = MagicMock()
+    empty.stop_reason = "end_turn"
+    empty.content = [block]
+    api.messages.create.return_value = empty
+
+    with caplog.at_level("INFO", logger="utils.question_generator"):
+        response = _post([LONG_TEXT])
+
+    assert response.status_code == 200
+    assert "reason" not in response.text  # never leaked to API clients
+    assert any("Cover page with student names and IDs." in r.getMessage() for r in caplog.records)
+
+
+# --- caps and document-reference filter ---------------------------------
+
+LONG_SECTION_TEXT = "word " * 200   # exactly LONG_SECTION_WORDS
+
+
+def _q(n, question_text=None, options=None):
+    return {
+        **QUESTION,
+        "question_text": question_text or f"Q{n}?",
+        "options": options or [f"a{n}", f"b{n}", f"c{n}", f"d{n}"],
+        "correct_answer": (options or [f"a{n}"])[0],
+    }
+
+
+def _texts(response):
+    return [q["question_text"] for q in response.json()["questions"]]
+
+
+def test_short_section_is_capped_at_3_keeping_model_order(api):
+    api.messages.create.return_value = _ok_response([_q(i) for i in range(1, 6)])
+
+    response = _post([LONG_TEXT])  # 20 words
+
+    assert _texts(response) == ["Q1?", "Q2?", "Q3?"]
+    assert "Write at most 3 questions." in api.messages.create.call_args.kwargs["messages"][0]["content"]
+
+
+def test_long_section_is_capped_at_5_keeping_model_order(api):
+    api.messages.create.return_value = _ok_response([_q(i) for i in range(1, 8)])
+
+    response = _post([LONG_SECTION_TEXT])  # 200 words
+
+    assert _texts(response) == ["Q1?", "Q2?", "Q3?", "Q4?", "Q5?"]
+    assert "Write at most 5 questions." in api.messages.create.call_args.kwargs["messages"][0]["content"]
+
+
+def test_total_cap_of_40_stops_sending_further_sections(api, caplog):
+    api.messages.create.return_value = _ok_response([_q(i) for i in range(1, 4)])  # 3 per section
+
+    with caplog.at_level("INFO", logger="main"):
+        response = _post([LONG_TEXT] * 20)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total_questions_generated"] == main.MAX_QUESTIONS_PER_REQUEST == 40
+    assert len(body["questions"]) == 40
+    # 13 sections give 39; the 14th is trimmed to 1; sections 15-20 are never sent.
+    assert api.messages.create.call_count == 14
+    assert [q["slide_number"] for q in body["questions"]][-1] == 14
+    assert any("Reached the cap of 40 questions" in r.getMessage() for r in caplog.records)
+
+
+def test_questions_referring_to_the_document_are_dropped_and_logged(api, caplog):
+    api.messages.create.return_value = _ok_response([
+        _q(1, question_text="What does the slide say about paging?"),
+        _q(2, options=["Shown in The Diagram", "b", "c", "d"]),
+        _q(3, question_text="Which scheduler is MENTIONED IN the notes?"),
+        _q(4, question_text="What does the textbook call a context switch?"),  # "textbook" is fine
+    ])
+
+    with caplog.at_level("WARNING", logger="utils.question_generator"):
+        response = _post([LONG_TEXT])
+
+    assert _texts(response) == ["What does the textbook call a context switch?"]
+    drops = [r.getMessage() for r in caplog.records if "dropped question" in r.getMessage()]
+    assert len(drops) == 3
+
+
+def test_filter_runs_before_the_cap(api):
+    api.messages.create.return_value = _ok_response([
+        _q(1, question_text="Per the slide, what is RR?"),
+        _q(2, question_text="In this section, what is SJF?"),
+        _q(3), _q(4), _q(5),
+    ])
+
+    response = _post([LONG_TEXT])
+
+    assert _texts(response) == ["Q3?", "Q4?", "Q5?"]

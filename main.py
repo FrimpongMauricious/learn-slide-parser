@@ -28,6 +28,10 @@ from utils.question_generator import (
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Hard cap on questions per /generate-questions request. Once reached, no
+# further sections are sent to the model, so a long document can't run up cost.
+MAX_QUESTIONS_PER_REQUEST = 40
+
 app = FastAPI(title="Slide Parser Service")
 
 # Maps a detected file_type to (parser function, extensions, mime types).
@@ -203,13 +207,21 @@ def generate_questions(parsed: ParsedFileIn):
     all_questions: list[dict] = []
     statuses: list[str] = []
     try:
-        for slide in parsed.slides:
+        for index, slide in enumerate(parsed.slides):
+            if len(all_questions) >= MAX_QUESTIONS_PER_REQUEST:
+                logger.info(
+                    "Reached the cap of %d questions; not sending the remaining %d section(s) "
+                    "(from slide %d) to the model.",
+                    MAX_QUESTIONS_PER_REQUEST, len(parsed.slides) - index, slide.slide_number,
+                )
+                break
             # Per-slide Claude API errors, invalid JSON, and schema-validation
             # failures are logged and treated as "no questions for this slide"
             # so one bad slide can't sink the batch.
             result = generate_questions_for_slide(client, slide.slide_number, slide.text)
             statuses.append(result.status)
-            all_questions.extend(result.questions)
+            remaining = MAX_QUESTIONS_PER_REQUEST - len(all_questions)
+            all_questions.extend(result.questions[:remaining])
     except AIServiceUnavailableError as exc:
         # Account-level failure (quota exhausted, bad key): every remaining
         # slide would fail the same way, so stop and report the outage
