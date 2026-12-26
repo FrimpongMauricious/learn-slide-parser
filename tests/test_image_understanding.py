@@ -14,6 +14,8 @@ import httpx2
 import pytest
 from docx.shared import Inches
 from fastapi.testclient import TestClient
+
+from auth_helpers import auth_headers
 from PIL import Image
 
 import main
@@ -228,7 +230,7 @@ def test_parse_returns_503_on_account_level_vision_error(client, diagram_ocr):
     client.messages.create.side_effect = anthropic.AuthenticationError(
         "invalid x-api-key", response=httpx2.Response(401, request=REQUEST, json=body), body=body
     )
-    response = TestClient(main.app).post("/parse", files={"file": ("chart.png", _png(), "image/png")})
+    response = TestClient(main.app).post("/parse", files={"file": ("chart.png", _png(), "image/png")}, headers=auth_headers())
     assert response.status_code == 503
     assert response.json() == {"detail": "AI question generation is temporarily unavailable.", "code": "AI_UNAVAILABLE"}
 
@@ -298,7 +300,7 @@ def test_parse_response_keeps_fields_and_adds_image_fields(tmp_path, monkeypatch
     document.save(path)
 
     with open(path, "rb") as f:
-        response = TestClient(main.app).post("/parse", files={"file": ("plain.docx", f.read())})
+        response = TestClient(main.app).post("/parse", files={"file": ("plain.docx", f.read())}, headers=auth_headers())
 
     assert response.status_code == 200
     body = response.json()
@@ -414,7 +416,7 @@ def test_account_level_vision_error_cancels_pending_calls(client, diagram_ocr):
 
 def test_parse_logs_a_summary_line(client, diagram_ocr, caplog):
     with caplog.at_level("INFO", logger="main"):
-        response = TestClient(main.app).post("/parse", files={"file": ("chart.png", _png(), "image/png")})
+        response = TestClient(main.app).post("/parse", files={"file": ("chart.png", _png(), "image/png")}, headers=auth_headers())
     assert response.status_code == 200
     summary = [r.getMessage() for r in caplog.records if r.getMessage().startswith("parse:")]
     assert len(summary) == 1

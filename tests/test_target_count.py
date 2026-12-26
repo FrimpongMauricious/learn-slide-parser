@@ -7,6 +7,8 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from auth_helpers import auth_headers
+
 import main
 from utils import question_generator as qg
 from utils.question_allocation import (
@@ -152,7 +154,7 @@ def _post(texts, **extra):
         "slides": [{"slide_number": i, "text": t} for i, t in enumerate(texts, start=1)],
         **extra,
     }
-    return TestClient(main.app).post("/generate-questions", json=payload)
+    return TestClient(main.app).post("/generate-questions", json=payload, headers=auth_headers())
 
 
 def _per_slide(body):

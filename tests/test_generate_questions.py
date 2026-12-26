@@ -13,6 +13,8 @@ import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
+from auth_helpers import auth_headers
+
 import main
 from utils import question_generator as qg
 
@@ -133,7 +135,7 @@ def _post(texts, target_count=None):
     }
     if target_count is not None:
         payload["target_count"] = target_count
-    return TestClient(main.app).post("/generate-questions", json=payload)
+    return TestClient(main.app).post("/generate-questions", json=payload, headers=auth_headers())
 
 
 def test_all_slides_fail_transiently_returns_503(api):

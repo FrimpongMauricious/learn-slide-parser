@@ -1,6 +1,7 @@
 """FastAPI microservice that parses lecture/study material into structured,
 per-slide or per-page text content. Intended to be called internally by a
-Spring Boot backend — no auth or persistence layer here, just parsing.
+Spring Boot backend and the app. /parse and /generate-questions require the
+backend's JWT access token (see utils/auth.py); there is no persistence here.
 """
 import logging
 import os
@@ -8,7 +9,7 @@ import shutil
 import tempfile
 import time
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -17,6 +18,7 @@ from parsers.docx_parser import parse_docx
 from parsers.image_parser import parse_image
 from parsers.pdf_parser import parse_pdf
 from parsers.pptx_parser import parse_pptx
+from utils.auth import check_generate_limit, require_user
 from utils.concurrency import MAX_CONCURRENT_AI_CALLS, run_in_order
 from utils.image_understanding import process_sections
 from utils.legacy_converter import convert_legacy_office
@@ -106,7 +108,7 @@ def health():
 
 
 @app.post("/parse")
-async def parse(file: UploadFile = File(...)):
+async def parse(file: UploadFile = File(...), user_id: str = Depends(require_user)):
     _, ext = os.path.splitext(file.filename or "")
     ext = ext.lower()
 
@@ -243,7 +245,10 @@ def _ai_unavailable_response() -> JSONResponse:
 
 
 @app.post("/generate-questions", response_model=GenerateQuestionsResponse)
-def generate_questions(parsed: ParsedFileIn):
+def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user)):
+    # Each request spends AI credit: cap it per user (429 past the limit).
+    check_generate_limit(user_id)
+
     # Missing/invalid API key affects every slide identically, so fail fast
     # with one clear error instead of repeating the same failure per slide.
     try:

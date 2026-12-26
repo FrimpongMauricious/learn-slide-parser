@@ -9,3 +9,4 @@ python-multipart
 anthropic
 python-dotenv
 brotli>=1.2
+PyJWT>=2.8

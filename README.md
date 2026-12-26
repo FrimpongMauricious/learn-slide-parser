@@ -1,8 +1,10 @@
 # Slide Parser Service
 
 A standalone Python microservice that parses lecture/study material (PPTX, PDF, DOCX, images)
-into structured, per-slide or per-page text content. Meant to be called internally by another
-backend (e.g. a Spring Boot service) — it has no auth or database layer.
+into structured, per-slide or per-page text content, and generates quiz questions from it.
+`/parse` and `/generate-questions` require the access token (JWT) issued by the Spring Boot
+backend, so only logged-in app users can call them (see "Authentication" below). There is no
+database layer.
 
 ## Supported file types
 
@@ -113,6 +115,32 @@ is loaded from a `.env` file via `python-dotenv` (see `utils/question_generator.
 If `ANTHROPIC_API_KEY` isn't set, `/generate-questions` returns a `500` with a clear
 message instead of crashing; `/parse`, `/health`, etc. are unaffected.
 
+## Authentication
+
+`POST /parse` and `POST /generate-questions` require the backend's access token:
+
+```
+Authorization: Bearer <access token>
+```
+
+- Set `JWT_SECRET` in `.env` to the **same value as the backend's** `JWT_SECRET`
+  (at least 32 bytes; `.env.example` has a placeholder).
+- The token must be HS256-signed with that secret, unexpired (`exp`), and carry the
+  user's UUID in `sub` — exactly what the backend's `JwtService` issues (15-minute
+  access tokens). Refresh tokens are not accepted here.
+- A missing, malformed, expired or wrongly signed token gets
+  **401** `{"detail": "Not authenticated"}` (with `WWW-Authenticate: Bearer`).
+- If `JWT_SECRET` is missing or shorter than 32 bytes, both endpoints refuse every
+  request with **500** `{"detail": "Authentication is not configured on the server."}`.
+- `GET /health` stays public.
+
+**Rate limit:** each user (token `sub`) may make at most **20** `/generate-questions`
+requests per hour (sliding window). The 21st gets **429** with a message such as
+`"Too many question generation requests: the limit is 20 per hour. Try again in about 12 minutes."`
+and a `Retry-After` header (seconds). Every authenticated, valid request counts, even
+ones that end in a 503. `/parse` is not limited. Counts are kept in memory: they reset
+when the service restarts and aren't shared between multiple worker processes.
+
 ## Endpoints
 
 ### `GET /health`
@@ -222,6 +250,8 @@ Notes:
 - If a slide's AI response isn't valid JSON, doesn't have exactly 4 options, or the
   `correct_answer` doesn't match one of them, that slide's questions are dropped and
   a warning is logged — it does not fail the whole request.
+- **401** — missing or invalid access token; **429** — more than 20 requests in the
+  last hour for this user (see "Authentication" above).
 - **500** — `ANTHROPIC_API_KEY` isn't configured (see "Setting up the Claude API key" above).
 - **503** `{"detail": "AI question generation is temporarily unavailable.", "code": "AI_UNAVAILABLE"}`
   — account-level failure (invalid key, billing problem, spend limit reached). Not
@@ -231,37 +261,43 @@ Notes:
 
 ## curl examples
 
+`/parse` and `/generate-questions` need an access token: log in through the backend and
+put the `accessToken` it returns in `TOKEN`:
+
 ```bash
-# Health check
+TOKEN="<access token from the backend login>"
+
+# Health check (no token needed)
 curl http://localhost:8000/health
 
 # PPTX
-curl -X POST http://localhost:8000/parse \
+curl -X POST http://localhost:8000/parse -H "Authorization: Bearer $TOKEN" \
   -F "file=@lecture.pptx"
 
 # PDF
-curl -X POST http://localhost:8000/parse \
+curl -X POST http://localhost:8000/parse -H "Authorization: Bearer $TOKEN" \
   -F "file=@notes.pdf"
 
 # DOCX
-curl -X POST http://localhost:8000/parse \
+curl -X POST http://localhost:8000/parse -H "Authorization: Bearer $TOKEN" \
   -F "file=@handout.docx"
 
 # Image (OCR)
-curl -X POST http://localhost:8000/parse \
+curl -X POST http://localhost:8000/parse -H "Authorization: Bearer $TOKEN" \
   -F "file=@whiteboard.png"
 
 # Legacy PPT (converted to PPTX before parsing)
-curl -X POST http://localhost:8000/parse \
+curl -X POST http://localhost:8000/parse -H "Authorization: Bearer $TOKEN" \
   -F "file=@old_lecture.ppt"
 
 # Legacy DOC (converted to DOCX before parsing)
-curl -X POST http://localhost:8000/parse \
+curl -X POST http://localhost:8000/parse -H "Authorization: Bearer $TOKEN" \
   -F "file=@old_handout.doc"
 
 # Generate questions: pipe a /parse response straight into /generate-questions
-curl -X POST http://localhost:8000/parse -F "file=@lecture.pptx" \
+curl -X POST http://localhost:8000/parse -H "Authorization: Bearer $TOKEN" -F "file=@lecture.pptx" \
   | curl -X POST http://localhost:8000/generate-questions \
+      -H "Authorization: Bearer $TOKEN" \
       -H "Content-Type: application/json" \
       -d @-
 ```
@@ -269,8 +305,9 @@ curl -X POST http://localhost:8000/parse -F "file=@lecture.pptx" \
 Or from a saved file:
 
 ```bash
-curl -X POST http://localhost:8000/parse -F "file=@lecture.pptx" -o parsed.json
+curl -X POST http://localhost:8000/parse -H "Authorization: Bearer $TOKEN" -F "file=@lecture.pptx" -o parsed.json
 curl -X POST http://localhost:8000/generate-questions \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d @parsed.json
 ```
@@ -278,6 +315,7 @@ curl -X POST http://localhost:8000/generate-questions \
 ### Swagger UI
 
 With the service running, open `http://localhost:8000/docs` for interactive
-API docs. Expand `POST /generate-questions`, click "Try it out", paste in the
+API docs. Click "Authorize" and paste an access token (without the `Bearer ` prefix)
+first. Expand `POST /generate-questions`, click "Try it out", paste in the
 JSON body from a `/parse` response (or the example above), and click
 "Execute" to see the generated questions.
