@@ -47,11 +47,13 @@ logger = logging.getLogger(__name__)
 # once (MAX_OCR_WORKERS) they compete for cores and each page gets slower, so
 # limit every Tesseract process to one thread. Read by each tesseract.exe
 # subprocess at start-up.
-os.environ["OMP_THREAD_LIMIT"] = "1"
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
-TESSERACT_CMD = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-if os.path.exists(TESSERACT_CMD):
-    pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+# Tesseract executable: TESSERACT_CMD from the environment (.env, loaded by
+# question_generator), e.g. C:\Program Files\Tesseract-OCR\tesseract.exe on
+# Windows; otherwise "tesseract" from PATH (Docker/Linux/Mac).
+TESSERACT_CMD = os.getenv("TESSERACT_CMD") or "tesseract"
+pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
 
 # Decorative-image filters.
 MIN_IMAGE_SIDE = 150          # px; skip if width or height is smaller

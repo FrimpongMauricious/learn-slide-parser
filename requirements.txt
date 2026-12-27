@@ -5,6 +5,7 @@ pymupdf
 python-docx
 pytesseract
 pillow
+numpy
 python-multipart
 anthropic
 python-dotenv

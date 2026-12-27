@@ -5,7 +5,7 @@ text, then its embedded images. A page with under RENDER_BELOW_WORDS words of
 text (e.g. a scanned page or a full-page figure) is instead rendered whole at
 RENDER_DPI, which also covers any images on it.
 """
-import fitz
+import pymupdf as fitz
 
 from utils.image_understanding import ImageRef
 

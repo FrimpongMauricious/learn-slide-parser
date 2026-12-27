@@ -1,0 +1,29 @@
+# Secrets: set ANTHROPIC_API_KEY / JWT_SECRET as Render environment variables
+.env
+.env.*
+!.env.example
+
+# Local environments and caches
+venv/
+.venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Not needed at runtime
+.git/
+.github/
+.vscode/
+.idea/
+tests/
+tmp/
+temp/
+uploads/
+sample_uploads/
+*.log
+Dockerfile
+.dockerignore

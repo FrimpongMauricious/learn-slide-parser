@@ -39,11 +39,12 @@ reflects the resolved modern type (`pptx`/`docx`), not `ppt`/`doc`.
 **Windows**
 1. Download the installer from the [UB Mannheim Tesseract build](https://github.com/UB-Mannheim/tesseract/wiki).
 2. Run it and note the install path (default: `C:\Program Files\Tesseract-OCR\tesseract.exe`).
-3. Add that folder to your `PATH`, or set it explicitly in Python before parsing:
-   ```python
-   import pytesseract
-   pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+3. Either add that folder to your `PATH`, or put the full path in `.env`:
    ```
+   TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe
+   ```
+   The service uses `TESSERACT_CMD` when it's set and `tesseract` from `PATH` otherwise
+   (which is what the Docker image uses).
 
 **macOS**
 ```bash
@@ -61,8 +62,7 @@ sudo apt-get install tesseract-ocr
 **Windows**
 1. Download the installer from [libreoffice.org](https://www.libreoffice.org/download/download/).
 2. Run it (default install path: `C:\Program Files\LibreOffice\program\soffice.exe`).
-3. Add that folder to your `PATH`, or reference `soffice.exe` directly — same situation
-   as Tesseract above:
+3. Add that folder to your `PATH`, or reference `soffice.exe` directly:
    ```python
    import utils.legacy_converter as legacy_converter
    legacy_converter.SOFFICE_CMD = r"C:\Program Files\LibreOffice\program\soffice.exe"
@@ -319,3 +319,42 @@ API docs. Click "Authorize" and paste an access token (without the `Bearer ` pre
 first. Expand `POST /generate-questions`, click "Try it out", paste in the
 JSON body from a `/parse` response (or the example above), and click
 "Execute" to see the generated questions.
+
+## Deploying to Render
+
+The repo includes a `Dockerfile` (Python 3.12 slim + Tesseract, runs as a non-root user)
+and a `.dockerignore` that keeps `.env`, `.git`, `tests/` and caches out of the image.
+
+1. In Render, create a **Web Service** from this repository and choose the **Docker**
+   runtime. Render builds the `Dockerfile` itself; no build or start command is needed.
+2. Under **Environment**, add:
+
+   | Variable            | Value                                                                 |
+   |---------------------|-----------------------------------------------------------------------|
+   | `ANTHROPIC_API_KEY` | Your Claude API key.                                                  |
+   | `JWT_SECRET`        | Exactly the same value as the backend's `JWT_SECRET` (32+ bytes).     |
+
+   Don't set `PORT` (Render provides it; the container listens on `${PORT:-8000}`) or
+   `TESSERACT_CMD` (Tesseract is on `PATH` in the image). `OMP_THREAD_LIMIT=1` is set in
+   the image.
+3. Set the **Health Check Path** to `/health`.
+4. Point the backend and the mobile app (`EXPO_PUBLIC_PARSER_URL`) at the service's
+   `https://<name>.onrender.com` URL.
+
+Notes:
+- The container runs **one** uvicorn worker on purpose: the per-user rate limit is kept
+  in memory, so more workers or instances would each keep their own count. Don't scale
+  to multiple instances without moving the limit to shared storage (e.g. Redis).
+- LibreOffice isn't in the image, so legacy `.ppt`/`.doc` uploads return a `422`
+  explaining that LibreOffice isn't installed. `.pptx`, `.docx`, `.pdf` and images work.
+- `.env` is never copied into the image; all secrets come from Render's environment.
+
+To try the image locally (with Docker installed):
+
+```bash
+docker build -t slide-parser .
+docker run --rm -p 8000:8000 --env-file .env -e TESSERACT_CMD= slide-parser
+```
+
+(`-e TESSERACT_CMD=` clears the Windows path from your local `.env` so the image's
+Linux `tesseract` is used.)

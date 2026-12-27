@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import anthropic
 import docx
-import fitz
+import pymupdf as fitz
 import httpx2
 import pytest
 from docx.shared import Inches
