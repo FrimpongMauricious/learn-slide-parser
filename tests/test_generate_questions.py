@@ -201,25 +201,16 @@ def test_model_not_found_returns_503_without_retrying(api, caplog):
     assert errors and "model: claude-nope" in errors[0].getMessage()
 
 
-def test_options_are_shuffled_and_correct_answer_still_matches(api, monkeypatch):
-    # Deterministic "shuffle": reverse, so the correct answer moves from first to last.
-    monkeypatch.setattr(qg.random, "shuffle", lambda items: items.reverse())
+def test_options_are_rearranged_and_correct_answer_still_matches(api):
+    # Final positions come from the deck-level balanced shuffle (test_answer_quality.py).
     api.messages.create.return_value = _ok_response()
 
     response = _post([LONG_TEXT])
 
     assert response.status_code == 200
     question = response.json()["questions"][0]
-    assert question["options"] == ["d", "c", "b", "a"]
+    assert sorted(question["options"]) == ["a", "b", "c", "d"]
     assert question["correct_answer"] == "a"
-    assert question["correct_answer"] in question["options"]
-
-
-def test_real_shuffle_keeps_the_same_options():
-    for _ in range(50):
-        shuffled = qg._shuffle_options(QUESTION)
-        assert sorted(shuffled["options"]) == sorted(QUESTION["options"])
-        assert shuffled["correct_answer"] in shuffled["options"]
     assert QUESTION["options"] == ["a", "b", "c", "d"]  # original not mutated
 
 
@@ -380,5 +371,5 @@ def test_summary_line_is_logged(api, caplog):
         _post([LONG_TEXT, LONG_TEXT, SHORT_TEXT])
     summary = [r.getMessage() for r in caplog.records if r.getMessage().startswith("generate-questions:")]
     assert len(summary) == 1
-    assert summary[0].startswith("generate-questions: 3 sections, 2 usable, target 20, 2 calls (0 top-up), 2 questions, ")
+    assert summary[0].startswith("generate-questions: 3 sections, 2 usable, target 20, 2 calls (0 top-up, 0 repair), 2 questions, ")
     assert summary[0].endswith("s total, 200")

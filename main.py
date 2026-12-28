@@ -18,10 +18,20 @@ from parsers.docx_parser import parse_docx
 from parsers.image_parser import parse_image
 from parsers.pdf_parser import parse_pdf
 from parsers.pptx_parser import parse_pptx
+from utils.answer_quality import (
+    arrange_deck,
+    correct_longest_rate,
+    flagged_budget,
+    format_stats,
+    position_counts,
+    question_flags,
+    request_rng,
+)
 from utils.auth import check_generate_limit, require_user
 from utils.concurrency import MAX_CONCURRENT_AI_CALLS, run_in_order
 from utils.image_understanding import process_sections
 from utils.legacy_converter import convert_legacy_office
+from utils.option_repair import repair_deck
 from utils.question_allocation import (
     DEFAULT_TARGET_COUNT,
     MAX_AVOID_QUESTIONS,
@@ -39,6 +49,7 @@ from utils.question_generator import (
     TRANSIENT_FAILURE,
     AIServiceUnavailableError,
     generate_questions_for_slide,
+    question_start,
     get_ai_client,
     should_skip_slide,
 )
@@ -309,8 +320,11 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
     # Sections whose first answer had questions (before repeats were dropped):
     # those can be topped up; an empty answer means nothing teachable.
     answered: set[int] = set()
-    api_calls = topup_calls = 0
+    api_calls = topup_calls = repair_calls = 0
     outcome = "200"
+    rng = request_rng()
+    generated: list[dict] = []  # every accepted question as the model wrote it (for the stats)
+    flagged = repaired = dropped_giveaways = 0
     try:
         # 2. First pass: every section with an allocation, MAX_CONCURRENT_AI_CALLS
         #    at a time. Per-slide API errors, invalid JSON and schema failures
@@ -347,6 +361,23 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
             )
             outcome = "503 (all transient failures)"
             return _ai_unavailable_response()
+
+        # Give-away check: questions whose correct answer stands out by length
+        # or by repeating the stem get their options rewritten in ONE batched
+        # call. Still-flagged ones are kept while under 20% of the deck, else
+        # dropped (the top-up round below can replace them).
+        first = [(i, q) for i in range(len(slides)) for q in per_section[i]]
+        generated.extend(q for _, q in first)
+        budget = flagged_budget(min(target, total_capacity))
+        repair = repair_deck(client, [q for _, q in first], budget)
+        repair_calls = repair.api_calls
+        api_calls += repair.api_calls
+        flagged, repaired, dropped_giveaways = repair.flagged, repair.repaired, repair.dropped
+        budget_left = max(0, budget - repair.kept_flagged)
+        per_section = {i: [] for i in range(len(slides))}
+        for (i, _), question in zip(first, repair.questions):
+            if question is not None:
+                per_section[i].append(question)
 
         # 3. One top-up round if short of the target: sections that produced
         #    questions but are below capacity are asked for NEW questions
@@ -386,6 +417,20 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
                                 slides[i].slide_number, question["question_text"],
                             )
                             continue
+                        generated.append(question)
+                        # Top-up questions aren't repaired (one repair call per
+                        # request); give-aways use what's left of the budget.
+                        flags = question_flags(question)
+                        if flags:
+                            flagged += 1
+                            if budget_left == 0:
+                                dropped_giveaways += 1
+                                logger.warning(
+                                    "Slide %d: dropped top-up question %r: give-away (%s).",
+                                    slides[i].slide_number, question_start(question["question_text"]), ", ".join(flags),
+                                )
+                                continue
+                            budget_left -= 1
                         per_section[i].append(question)
                         accepted.append(question)
     except AIServiceUnavailableError as exc:
@@ -397,15 +442,25 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
         return _ai_unavailable_response()
     finally:
         logger.info(
-            "generate-questions: %d sections, %d usable, target %d, %d calls (%d top-up), "
+            "generate-questions: %d sections, %d usable, target %d, %d calls (%d top-up, %d repair), "
             "%d questions, %.1fs total, %s",
-            len(slides), usable, target, api_calls, topup_calls,
+            len(slides), usable, target, api_calls, topup_calls, repair_calls,
             sum(len(questions) for questions in per_section.values()),
             time.perf_counter() - started, outcome,
         )
 
     # Section order, first-pass questions before top-up ones; never above target.
     all_questions = [q for i in range(len(slides)) for q in per_section[i]][:target]
+
+    # Balanced correct-answer letters across the deck (seeded per request).
+    before = correct_longest_rate(generated)
+    all_questions, exceptions = arrange_deck(all_questions, rng)
+    if all_questions:
+        logger.info(format_stats(
+            position_counts(all_questions), before, correct_longest_rate(all_questions),
+            flagged, repaired, dropped_giveaways, exceptions,
+        ))
+
     content_limited = len(all_questions) < target
     if content_limited:
         logger.info(

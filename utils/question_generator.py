@@ -12,7 +12,6 @@ AIServiceUnavailableError immediately instead of being retried per slide.
 import json
 import logging
 import os
-import random
 import re
 import time
 from dataclasses import dataclass, field
@@ -93,9 +92,12 @@ Every question must make sense on its own, in both the question and its options.
 
 Answer options:
 - Exactly 4 options, exactly one of them correct. "correct_answer" must exactly match one option string.
-- Distractors must be plausible to a student who has not mastered the topic: drawn from the same domain, and similar to the correct answer in length, grammatical form and level of detail.
-- The correct answer must not stand out. It must not usually be the longest, most detailed or most qualified option; vary which option is longest from question to question.
-- No "all of the above" or "none of the above".
+- All options for a question must be similar in length (within about 25% of each other) and in level of detail, grammatical form and specificity.
+- Distractors must be plausible to someone who half-understands the topic: common misconceptions, near-misses, or true but irrelevant statements, drawn from the same domain. Never obviously silly.
+- The correct answer must not be the only option with qualifiers, examples, extra clauses or technical precision; give the distractors the same.
+- No grammatical give-aways: the stem's "a"/"an" or singular/plural must fit every option, not just the correct one. Do not let only the correct answer repeat words from the question.
+- Do not put absolute words ("always", "never", "only") in the distractors alone.
+- Never use options that refer to other options: no "All of the above", "None of the above", "All of these", "Both A and B", "Neither A nor B" or "A and C only".
 
 Also give each question a "difficulty" of "easy", "medium" or "hard", and a short "topic_tag" naming the subject concept.
 
@@ -274,7 +276,7 @@ def _validate_response(parsed: object) -> list[dict] | None:
     return questions
 
 
-def _question_start(text: str, length: int = 40) -> str:
+def question_start(text: str, length: int = 40) -> str:
     """The first few words of a question, for logs that shouldn't carry the full text."""
     text = " ".join(text.split())
     return text if len(text) <= length else text[:length].rstrip() + "..."
@@ -288,17 +290,6 @@ def _document_reference(question: dict) -> str | None:
             return match.group(0)
     return None
 
-
-def _shuffle_options(question: dict) -> dict:
-    """Return a copy of the question with its options in random order.
-
-    Models tend to put the correct answer in the same position; shuffling in
-    code removes that bias. correct_answer is the option's text, so it still
-    matches after shuffling.
-    """
-    options = list(question["options"])
-    random.shuffle(options)
-    return {**question, "options": options}
 
 
 AVOID_INSTRUCTION = (
@@ -434,7 +425,7 @@ def generate_questions_for_slide(
             dropped_invalid += 1
             logger.warning(
                 "Slide %d: dropped question %r (%s).",
-                slide_number, _question_start(question["question_text"]), problem,
+                slide_number, question_start(question["question_text"]), problem,
             )
         else:
             normalized_questions.append(normalized)
@@ -467,12 +458,11 @@ def generate_questions_for_slide(
             slide_number, reason.strip() or "(none given)",
         )
 
+    # Options stay in the model's order here; the deck-level balanced
+    # shuffle in utils.answer_quality sets the final positions.
     return SlideResult(
         SUCCEEDED,
-        [
-            {**_shuffle_options(question), "slide_number": slide_number}
-            for question in kept_questions
-        ],
+        [{**question, "slide_number": slide_number} for question in kept_questions],
         api_calls=api_calls,
         dropped_invalid=dropped_invalid,
     )

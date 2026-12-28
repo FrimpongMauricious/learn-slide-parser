@@ -96,7 +96,9 @@ def _questions_response(questions):
 
 
 def _question(text, answer):
-    return {"question_text": text, "options": [answer, "x1", "x2", "x3"], "correct_answer": answer,
+    # Distractors as long as the answer, so no length give-away is flagged.
+    options = [answer, *(f"{answer} {letter}" for letter in "bcd")]
+    return {"question_text": text, "options": options, "correct_answer": answer,
             "difficulty": "easy", "topic_tag": "t"}
 
 

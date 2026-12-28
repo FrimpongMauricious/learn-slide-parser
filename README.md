@@ -254,6 +254,23 @@ Notes:
   question is dropped (with a warning) if its answer still matches no option, the
   letter and text disagree, or it has duplicate options or fewer than 2 / more than 6
   options; the top-up round can replace it.
+- Answer biases are removed so a student can't beat chance by picking the longest
+  option or a fixed letter:
+  - **Positions:** the model's option order isn't trusted. Correct answers are spread
+    evenly over the letters across the response (each letter within ±1, at most 3 in a
+    row, no ABCD-style patterns); distractors are shuffled into the other slots.
+    Exceptions: questions with options like "All of the above" / "Both A and B" keep
+    their order, and all-numeric options (numbers, years, quantities, ranges with the
+    same unit) are sorted ascending.
+  - **Length and wording:** a question is flagged when its correct answer is longer
+    than every distractor (or shorter than every distractor) by more than 30% *and*
+    more than 12 characters, or is the only option repeating a distinctive word from
+    the question. Flagged first-pass questions get their options rewritten in **one**
+    batched Claude call per request. Questions still flagged afterwards are kept while
+    under 20% of the deck, otherwise dropped (the top-up round can replace them). If the
+    repair call fails, the questions are kept as they were.
+  - One INFO line per request reports the correct-position counts, the correct-longest
+    rate as generated vs returned, flagged/repaired/dropped counts and exceptions.
 - If a slide's AI response isn't valid JSON or doesn't have the expected fields and
   types, that slide's questions are dropped and a warning is logged — it does not fail
   the whole request.
