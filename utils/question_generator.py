@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 import anthropic
 from dotenv import load_dotenv
 
+from utils.question_normalizer import normalize_question
+
 load_dotenv()
 
 logger = logging.getLogger(__name__)
@@ -101,8 +103,9 @@ Also give each question a "difficulty" of "easy", "medium" or "hard", and a shor
 """
 
 # Enforced by the API via structured outputs, so the response is always
-# parseable JSON in this shape. Counts (1-3 questions, 4 options) and
-# correct_answer-in-options are still checked by _validate_response.
+# parseable JSON in this shape. Field types are still checked by
+# _validate_response; option counts and correct_answer-in-options per question
+# by utils.question_normalizer.
 QUESTIONS_SCHEMA = {
     "type": "object",
     "properties": {
@@ -151,6 +154,7 @@ class SlideResult:
     status: str
     questions: list[dict] = field(default_factory=list)
     api_calls: int = 0  # Claude requests made for this slide, retries included
+    dropped_invalid: int = 0  # questions dropped by normalize_question (bad options/answer)
 
 
 def get_ai_client() -> anthropic.Anthropic:
@@ -228,14 +232,15 @@ def _retry_delay(exc: anthropic.APIError, attempt: int) -> float:
 
 
 def _validate_response(parsed: object) -> list[dict] | None:
-    """Validate the full parsed AI response against the required schema.
+    """Validate the structure of the parsed AI response.
 
-    Returns the list of question dicts if every question in the response is
-    well-formed (an empty list is valid: the model returns it for slides with
-    nothing teachable), or None if any part of the response is malformed — in which
-    case the caller drops the whole slide's questions rather than picking out
-    the valid ones, since a partially-malformed response suggests the model
-    didn't follow the schema and shouldn't be trusted piecemeal.
+    Returns the list of question dicts if every question has the right fields
+    and types (an empty list is valid: the model returns it for slides with
+    nothing teachable), or None if the structure is malformed — in which case
+    the caller drops the whole slide's questions, since a response that ignores
+    the schema shouldn't be trusted piecemeal. Option counts, duplicates and
+    whether correct_answer matches an option are checked per question by
+    normalize_question, which drops only the bad question.
     """
     if not isinstance(parsed, dict):
         return None
@@ -249,12 +254,10 @@ def _validate_response(parsed: object) -> list[dict] | None:
             return None
 
         options = question.get("options")
-        if not isinstance(options, list) or len(options) != 4:
-            return None
-        if not all(isinstance(option, str) and option for option in options):
+        if not isinstance(options, list) or not all(isinstance(option, str) for option in options):
             return None
 
-        if question.get("correct_answer") not in options:
+        if not isinstance(question.get("correct_answer"), str):
             return None
 
         if question.get("difficulty") not in VALID_DIFFICULTIES:
@@ -269,6 +272,12 @@ def _validate_response(parsed: object) -> list[dict] | None:
             return None
 
     return questions
+
+
+def _question_start(text: str, length: int = 40) -> str:
+    """The first few words of a question, for logs that shouldn't carry the full text."""
+    text = " ".join(text.split())
+    return text if len(text) <= length else text[:length].rstrip() + "..."
 
 
 def _document_reference(question: dict) -> str | None:
@@ -414,9 +423,25 @@ def generate_questions_for_slide(
         logger.warning("Slide %d: AI response failed schema validation, skipping this slide.", slide_number)
         return SlideResult(FAILED, api_calls=api_calls)
 
+    # Make correct_answer exactly one of the options; drop questions where
+    # that's impossible or the options are unusable. The top-up round can
+    # replace them.
+    normalized_questions = []
+    dropped_invalid = 0
+    for question in validated_questions:
+        normalized, problem = normalize_question(question)
+        if normalized is None:
+            dropped_invalid += 1
+            logger.warning(
+                "Slide %d: dropped question %r (%s).",
+                slide_number, _question_start(question["question_text"]), problem,
+            )
+        else:
+            normalized_questions.append(normalized)
+
     # Drop questions that refer to the document rather than the subject.
     kept_questions = []
-    for question in validated_questions:
+    for question in normalized_questions:
         phrase = _document_reference(question)
         if phrase:
             logger.warning(
@@ -449,4 +474,5 @@ def generate_questions_for_slide(
             for question in kept_questions
         ],
         api_calls=api_calls,
+        dropped_invalid=dropped_invalid,
     )

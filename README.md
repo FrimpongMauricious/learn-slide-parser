@@ -247,9 +247,16 @@ Notes:
   new questions (near-duplicates are dropped). The result never exceeds `target_count`.
 - `content_limited` is `true` when fewer than `requested_count` questions came back,
   usually because the file doesn't have enough content.
-- If a slide's AI response isn't valid JSON, doesn't have exactly 4 options, or the
-  `correct_answer` doesn't match one of them, that slide's questions are dropped and
-  a warning is logged — it does not fail the whole request.
+- Every returned question's `correct_answer` is exactly one of its `options`. Options
+  and answers are trimmed (inner spaces collapsed); an answer that matches an option
+  only case-insensitively, or is given as a letter ("B", "(c)", "Option C") or a letter
+  plus the option text ("B. Paris"), is replaced by that option's exact text. A
+  question is dropped (with a warning) if its answer still matches no option, the
+  letter and text disagree, or it has duplicate options or fewer than 2 / more than 6
+  options; the top-up round can replace it.
+- If a slide's AI response isn't valid JSON or doesn't have the expected fields and
+  types, that slide's questions are dropped and a warning is logged — it does not fail
+  the whole request.
 - **401** — missing or invalid access token; **429** — more than 20 requests in the
   last hour for this user (see "Authentication" above).
 - **500** — `ANTHROPIC_API_KEY` isn't configured (see "Setting up the Claude API key" above).

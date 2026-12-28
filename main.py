@@ -328,7 +328,9 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
         for i, result in zip(first_pass, results):
             statuses[i] = result.status
             api_calls += result.api_calls
-            if result.questions:
+            # A section that only produced unusable questions (answer not in
+            # its options, etc.) still has content: let the top-up round ask again.
+            if result.questions or result.dropped_invalid:
                 answered.add(i)
             per_section[i] = drop_avoided(i, result.questions)
 
