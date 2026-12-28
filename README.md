@@ -283,6 +283,66 @@ Notes:
 - Claude rate limits/overload/timeouts/API errors on an individual slide are retried
   up to 2 times, then logged and skipped; remaining slides are still processed.
 
+## Background jobs (live progress)
+
+The same work as `/parse` and `/generate-questions`, run in the background so the app
+can show progress. The sync endpoints are unchanged. Same input and the same auth.
+
+- `POST /parse/jobs` (multipart `file`), `POST /generate-questions/jobs` (JSON) →
+  **202** `{"job_id": "..."}` right away. An unsupported file type (400), an invalid
+  body (422) or the hourly limit (429) is reported immediately, with no job created.
+  Generate jobs count toward the same 20-per-hour limit.
+- `GET /jobs/{job_id}` →
+  ```json
+  {"job_id": "...", "status": "running", "stage": "writing",
+   "progress": {"current": 3, "total": 6},
+   "detail": {"sections_done": 3, "sections_total": 3, "questions_kept": 6, "target": 12},
+   "questions_so_far": 6,
+   "started_at": "2026-12-28T02:24:33.573Z", "updated_at": "2026-12-28T02:24:33.637Z"}
+  ```
+  `status` is `running`, `done`, `failed` or `cancelled`. `result` (the sync endpoint's
+  body) appears only when `done`; `error` (`{"code", "message"}`) only when `failed`.
+  Codes: `AI_UNAVAILABLE`, `AI_NOT_CONFIGURED`, `PARSE_FAILED`, `JOB_TIMEOUT`,
+  `INTERNAL_ERROR`.
+- `DELETE /jobs/{job_id}` cancels: no new AI/OCR call starts for that job (calls
+  already running may finish) and its status becomes `cancelled` at once.
+- Only the job's creator (token `sub`) can see or cancel it; anyone else gets **404**.
+  At most **2** running jobs per user; a third gets **429** with `"code": "TOO_MANY_JOBS"`.
+
+**Stages:** parse: `reading` → `reading_images` (only if there are images) →
+`finishing`. Generate: `writing` → `checking_quality` → `topping_up` (only if needed)
+→ `finishing`.
+
+**Progress** is one counter per job, updated as work completes: `current` never
+decreases, and `total` is set once and may grow once when a later stage adds work.
+- Parse: pages/slides (DOCX: paragraphs) read, then +2 per kept image (its OCR, then
+  its resolution: OCR text kept or vision description done).
+- Generate: sections answered, then + the top-up calls.
+
+`detail` gives the named counts behind `progress`, for display text:
+- Parse: `{"unit", "pages_done", "pages_total", "images_done", "images_total"}`.
+  `unit` says what a "page" is: `"page"` (PDF), `"slide"` (PPTX/PPT), `"paragraph"`
+  (DOCX/DOC) or `"image"` (PNG/JPG upload). `images_total` counts the images kept
+  for reading (decorative ones are skipped) and is known from `reading_images` on.
+  `images_done` counts images fully handled (OCR, plus the description if one was
+  made).
+- Generate: `{"sections_done", "sections_total", "questions_kept", "target"}`. Top-up
+  calls aren't counted as sections; they only add to `progress`. `questions_kept`
+  can drop at `checking_quality`.
+
+**Time limit:** a job still running after **10 minutes** fails with
+`{"code": "JOB_TIMEOUT", "message": "This took too long. Please try again."}`. Its
+slot is freed at once, and any work still running is discarded, as with cancel.
+
+`questions_so_far` (generate only) is the valid questions kept so far. It can go
+**down** at `checking_quality` when give-aways are dropped. `progress` is `null` until
+a total is known.
+
+**Storage:** in memory, one process. Finished jobs are deleted 15 minutes after they
+end, and a restart loses all jobs. In both cases `GET` returns 404: treat that as
+"lost, retry". Jobs and sync requests share the same process-wide limits: 5 Claude
+calls and 4 OCR runs at once.
+
 ## curl examples
 
 `/parse` and `/generate-questions` need an access token: log in through the backend and

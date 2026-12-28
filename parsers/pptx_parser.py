@@ -5,6 +5,7 @@ paragraphs and pictures in shape order.
 """
 from pptx import Presentation
 
+from utils import jobs
 from utils.image_understanding import ImageRef
 
 
@@ -20,6 +21,7 @@ def parse_pptx(file_path: str) -> list[dict]:
     """Return a list of {slide_number, parts} dicts, one per slide, in order."""
     presentation = Presentation(file_path)
     sections = []
+    jobs.pages_found(len(presentation.slides))
 
     for index, slide in enumerate(presentation.slides, start=1):
         parts: list = []
@@ -37,5 +39,6 @@ def parse_pptx(file_path: str) -> list[dict]:
                 parts.append(ImageRef(blob, source=f"slide {index} picture {picture_number}"))
 
         sections.append({"slide_number": index, "parts": parts})
+        jobs.page_done()
 
     return sections

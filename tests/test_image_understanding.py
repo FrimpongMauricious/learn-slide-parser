@@ -405,6 +405,14 @@ def test_account_level_vision_error_cancels_pending_calls(client, diagram_ocr):
 
     sections = [_section(*[_ref(_png(300 + i, seed=i)) for i in range(10)])]
 
+    # AI slots are process-wide: wait until calls left in flight by earlier
+    # tests have released theirs, so they can't delay this timed section.
+    from utils import concurrency
+    held = [concurrency._ai_slots.acquire(timeout=5) for _ in range(concurrency.MAX_CONCURRENT_AI_CALLS)]
+    for acquired in held:
+        if acquired:
+            concurrency._ai_slots.release()
+
     started = time.perf_counter()
     with pytest.raises(qg.AIServiceUnavailableError):
         iu.process_sections(sections)

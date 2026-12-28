@@ -7,6 +7,7 @@ RENDER_DPI, which also covers any images on it.
 """
 import pymupdf as fitz
 
+from utils import jobs
 from utils.image_understanding import ImageRef
 
 RENDER_BELOW_WORDS = 15
@@ -18,6 +19,7 @@ def parse_pdf(file_path: str) -> list[dict]:
     sections = []
 
     with fitz.open(file_path) as document:
+        jobs.pages_found(len(document))
         for index, page in enumerate(document, start=1):
             text = page.get_text().strip()
             parts: list = [text]
@@ -39,5 +41,6 @@ def parse_pdf(file_path: str) -> list[dict]:
                         parts.append(ImageRef(extracted["image"], source=f"page {index} image {image_number}"))
 
             sections.append({"slide_number": index, "parts": parts})
+            jobs.page_done()
 
     return sections

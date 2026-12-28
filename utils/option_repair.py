@@ -17,6 +17,7 @@ import anthropic
 
 from utils import question_generator as qg
 from utils.answer_quality import question_flags, stem_keyword_giveaway
+from utils.concurrency import ai_slot
 from utils.question_normalizer import normalize_question
 
 logger = logging.getLogger(__name__)
@@ -104,13 +105,14 @@ def _call(client: anthropic.Anthropic, items: list[dict]) -> tuple[dict | None, 
         calls += 1
         started = time.perf_counter()
         try:
-            response = client.messages.create(
-                model=qg.MODEL,
-                max_tokens=qg.MAX_OUTPUT_TOKENS,
-                system=REPAIR_SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": content}],
-                output_config={"effort": "low", "format": {"type": "json_schema", "schema": REPAIR_SCHEMA}},
-            )
+            with ai_slot():
+                response = client.messages.create(
+                    model=qg.MODEL,
+                    max_tokens=qg.MAX_OUTPUT_TOKENS,
+                    system=REPAIR_SYSTEM_PROMPT,
+                    messages=[{"role": "user", "content": content}],
+                    output_config={"effort": "low", "format": {"type": "json_schema", "schema": REPAIR_SCHEMA}},
+                )
             logger.info("Option repair: Claude call %d took %.2fs.", calls, time.perf_counter() - started)
             break
         except anthropic.APIError as exc:

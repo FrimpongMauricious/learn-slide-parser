@@ -39,7 +39,8 @@ import pytesseract
 from PIL import Image, UnidentifiedImageError
 
 from utils import question_generator as qg
-from utils.concurrency import MAX_CONCURRENT_AI_CALLS, MAX_OCR_WORKERS, run_in_order
+from utils import jobs as job_progress
+from utils.concurrency import MAX_CONCURRENT_AI_CALLS, MAX_OCR_WORKERS, ai_slot, ocr_slot, run_in_order
 
 logger = logging.getLogger(__name__)
 
@@ -211,7 +212,8 @@ def _to_rgb(image: Image.Image) -> Image.Image:
 def ocr_image(image: Image.Image) -> tuple[str, int, float]:
     """Run Tesseract. Returns (text, confident word count, non-text ink ratio)."""
     rgb = _to_rgb(image)
-    data = pytesseract.image_to_data(rgb, output_type=pytesseract.Output.DICT)
+    with ocr_slot():
+        data = pytesseract.image_to_data(rgb, output_type=pytesseract.Output.DICT)
 
     gray = np.asarray(rgb.convert("L"))
     dark = gray < 128
@@ -295,25 +297,26 @@ def describe_image(client: anthropic.Anthropic, image: Image.Image, source: str)
     png = _prepare_for_vision(image)
     started = time.perf_counter()
     try:
-        response = client.messages.create(
-            model=qg.MODEL,
-            max_tokens=VISION_MAX_TOKENS,
-            system=VISION_SYSTEM_PROMPT,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": "image/png",
-                            "data": base64.standard_b64encode(png).decode("ascii"),
+        with ai_slot():
+            response = client.messages.create(
+                model=qg.MODEL,
+                max_tokens=VISION_MAX_TOKENS,
+                system=VISION_SYSTEM_PROMPT,
+                messages=[{
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": base64.standard_b64encode(png).decode("ascii"),
+                            },
                         },
-                    },
-                    {"type": "text", "text": "Describe this image as instructed."},
-                ],
-            }],
-        )
+                        {"type": "text", "text": "Describe this image as instructed."},
+                    ],
+                }],
+            )
     except anthropic.APIError as exc:
         logger.info("%s: vision call failed after %.2fs.", source, time.perf_counter() - started)
         if qg._is_account_level_error(exc):
@@ -358,6 +361,7 @@ def _run_ocr(job: _ImageJob) -> None:
         job.ocr_text, job.words, job.non_text_ink = "", 0, 1.0
     job.ocr_seconds = time.perf_counter() - started
     logger.info("%s: OCR took %.2fs (%d words).", job.ref.source, job.ocr_seconds, job.words)
+    job_progress.image_ocr_done()
 
 
 def _set_fallback(job: _ImageJob, why: str) -> None:
@@ -382,6 +386,7 @@ def _run_vision(job: _ImageJob, client: anthropic.Anthropic) -> None:
         job.text, job.how = f"{job.ocr_text}\n[Figure: {description}]", "vision"
     else:
         job.text, job.how = f"[Figure: {description}]", "vision"
+    job_progress.images_done()
 
 
 def process_sections(sections: list[dict], stats: dict | None = None) -> list[dict]:
@@ -423,6 +428,12 @@ def process_sections(sections: list[dict], stats: dict | None = None) -> list[di
                 jobs_by_part[id(part)] = _ImageJob(part, image)
     jobs = list(jobs_by_part.values())
 
+    # Job progress: each kept image is 2 units, its OCR and its resolution
+    # (OCR text kept, or the vision description done).
+    if jobs:
+        job_progress.set_stage("reading_images")
+        job_progress.images_found(len(jobs))
+
     # 2. OCR, concurrently.
     ocr_started = time.perf_counter()
     run_in_order(_run_ocr, jobs, MAX_OCR_WORKERS)
@@ -443,6 +454,8 @@ def process_sections(sections: list[dict], stats: dict | None = None) -> list[di
         else:
             job.vision_slot = len(vision_jobs) + 1
             vision_jobs.append(job)
+
+    job_progress.images_done(len(jobs) - len(vision_jobs))  # resolved without vision
 
     # 4. Vision calls, concurrently.
     vision_started = time.perf_counter()

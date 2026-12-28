@@ -27,6 +27,7 @@ from utils.answer_quality import (
     question_flags,
     request_rng,
 )
+from utils import jobs
 from utils.auth import check_generate_limit, require_user
 from utils.concurrency import MAX_CONCURRENT_AI_CALLS, run_in_order
 from utils.image_understanding import process_sections
@@ -90,6 +91,9 @@ SUPPORTED_TYPES = {
 # Legacy Office formats we accept by converting them to a modern format first
 # (via LibreOffice, see utils/legacy_converter.py) and then reusing the
 # existing parser for the resolved type below.
+# What a "page" is in a job's progress detail, per file type.
+PAGE_UNITS = {"pdf": "page", "pptx": "slide", "docx": "paragraph", "image": "image"}
+
 LEGACY_EXTENSIONS = {
     ".ppt": "pptx",
     ".doc": "docx",
@@ -118,8 +122,26 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/parse")
-async def parse(file: UploadFile = File(...), user_id: str = Depends(require_user)):
+class ServiceError(Exception):
+    """A request failure shared by the sync endpoints and jobs: HTTP status, code, message."""
+
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status, self.code, self.message = status, code, message
+
+
+AI_UNAVAILABLE_MESSAGE = "AI question generation is temporarily unavailable."
+
+
+def _service_error_response(exc: ServiceError) -> JSONResponse:
+    """The sync endpoints' response for a ServiceError, exactly as before jobs existed."""
+    if exc.code == "AI_UNAVAILABLE":
+        return _ai_unavailable_response()
+    raise HTTPException(status_code=exc.status, detail=exc.message)
+
+
+def _upload_type(file: UploadFile) -> tuple[str, str, bool]:
+    """(extension, file_type, is_legacy) for an upload; 400 if unsupported."""
     _, ext = os.path.splitext(file.filename or "")
     ext = ext.lower()
 
@@ -138,32 +160,52 @@ async def parse(file: UploadFile = File(...), user_id: str = Depends(require_use
             status_code=400,
             detail=f"Unsupported file type. Supported types: {supported}",
         )
+    return ext, file_type, is_legacy
 
+
+async def _save_upload(file: UploadFile, ext: str) -> tuple[str, str]:
+    """Persists the upload in a new temp directory; returns (tmp_dir, path).
+
+    Libraries that need a real filesystem path (python-pptx, fitz,
+    python-docx, Pillow, LibreOffice) open it from there; for legacy formats
+    the converted copy goes in the same directory.
+    """
+    tmp_dir = tempfile.mkdtemp(prefix="slide_parser_")
+    try:
+        upload_path = os.path.join(tmp_dir, f"upload{ext}")
+        contents = await file.read()
+        with open(upload_path, "wb") as tmp_file:
+            tmp_file.write(contents)
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    return tmp_dir, upload_path
+
+
+def run_parse(upload_path: str, filename: str | None, file_type: str, is_legacy: bool) -> dict:
+    """Blocking: converts (legacy), parses, reads images. Returns the /parse body.
+
+    Raises ServiceError (503 AI_UNAVAILABLE, 422 PARSE_FAILED). Reports job
+    progress when run as a job (utils.jobs).
+    """
     parser = SUPPORTED_TYPES[file_type]["parser"]
-
-    # Persist the upload (and, for legacy formats, its converted copy) inside
-    # a dedicated temp directory so libraries that need a real filesystem
-    # path (python-pptx, fitz, python-docx, Pillow, LibreOffice) can open it.
     started = time.perf_counter()
     stats: dict = {}
     slides: list[dict] = []
     outcome = "error"
-    tmp_dir = tempfile.mkdtemp(prefix="slide_parser_")
     try:
-        contents = await file.read()
-        upload_path = os.path.join(tmp_dir, f"upload{ext}")
-        with open(upload_path, "wb") as tmp_file:
-            tmp_file.write(contents)
-
+        jobs.set_stage("reading")
+        jobs.set_unit(PAGE_UNITS[file_type])
         if is_legacy:
             parse_path = convert_legacy_office(upload_path, file_type)
         else:
             parse_path = upload_path
-
-        # Parsing, OCR and image-description calls are blocking; run them off
-        # the event loop.
-        slides = await run_in_threadpool(lambda: process_sections(parser(parse_path), stats))
+        slides = process_sections(parser(parse_path), stats)
+        jobs.set_stage("finishing")
         outcome = "200"
+    except jobs.JobCancelled:
+        outcome = "cancelled"
+        raise
     except HTTPException:
         raise
     except AIServiceUnavailableError as exc:
@@ -171,15 +213,11 @@ async def parse(file: UploadFile = File(...), user_id: str = Depends(require_use
         # model not found): same 503 as /generate-questions.
         logger.error("AI image description unavailable: %s", exc)
         outcome = "503"
-        return _ai_unavailable_response()
+        raise ServiceError(503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE)
     except Exception as exc:
         outcome = "422"
-        raise HTTPException(
-            status_code=422,
-            detail=f"Failed to parse file '{file.filename}': {exc}",
-        )
+        raise ServiceError(422, "PARSE_FAILED", f"Failed to parse file '{filename}': {exc}")
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
         logger.info(
             "parse: %s, %d sections, %d images (%d skipped, %d OCR, %d vision calls), "
             "OCR %.1fs, vision %.1fs, %.1fs total, %s",
@@ -189,14 +227,27 @@ async def parse(file: UploadFile = File(...), user_id: str = Depends(require_use
             time.perf_counter() - started, outcome,
         )
 
-    return JSONResponse(
-        {
-            "filename": file.filename,
-            "file_type": file_type,
-            "slide_count": len(slides),
-            "slides": slides,
-        }
-    )
+    return {
+        "filename": filename,
+        "file_type": file_type,
+        "slide_count": len(slides),
+        "slides": slides,
+    }
+
+
+@app.post("/parse")
+async def parse(file: UploadFile = File(...), user_id: str = Depends(require_user)):
+    ext, file_type, is_legacy = _upload_type(file)
+    tmp_dir, upload_path = await _save_upload(file, ext)
+    try:
+        # Parsing, OCR and image-description calls are blocking; run them off
+        # the event loop.
+        body = await run_in_threadpool(run_parse, upload_path, file.filename, file_type, is_legacy)
+    except ServiceError as exc:
+        return _service_error_response(exc)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return JSONResponse(body)
 
 
 # --- /generate-questions -----------------------------------------------
@@ -259,13 +310,22 @@ def _ai_unavailable_response() -> JSONResponse:
 def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user)):
     # Each request spends AI credit: cap it per user (429 past the limit).
     check_generate_limit(user_id)
+    try:
+        return run_generation(parsed)
+    except ServiceError as exc:
+        return _service_error_response(exc)
 
+
+def run_generation(parsed: ParsedFileIn) -> GenerateQuestionsResponse:
+    """Blocking: generates the deck. Raises ServiceError (503 AI_UNAVAILABLE,
+    500 AI_NOT_CONFIGURED). Reports job progress when run as a job (utils.jobs).
+    """
     # Missing/invalid API key affects every slide identically, so fail fast
     # with one clear error instead of repeating the same failure per slide.
     try:
         client = get_ai_client()
     except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise ServiceError(500, "AI_NOT_CONFIGURED", str(exc))
 
     started = time.perf_counter()
     target = parsed.target_count
@@ -331,22 +391,27 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
         #    are logged and give "no questions for this slide"; account-level
         #    errors raise, cancelling pending calls.
         first_pass = [i for i in range(len(slides)) if allocation[i] > 0]
-        results = run_in_order(
-            lambda i: generate_questions_for_slide(
+        jobs.set_stage("writing")
+        jobs.sections_found(len(first_pass), target)
+
+        def write_section(i: int):
+            result = generate_questions_for_slide(
                 client, slides[i].slide_number, slides[i].text, allocation[i],
                 avoid_questions=avoid_in_prompt[i] or None,
-            ),
-            first_pass,
-            MAX_CONCURRENT_AI_CALLS,
-        )
-        for i, result in zip(first_pass, results):
+            )
+            kept = drop_avoided(i, result.questions)
+            jobs.section_done(questions_kept=len(kept))
+            return result, kept
+
+        results = run_in_order(write_section, first_pass, MAX_CONCURRENT_AI_CALLS)
+        for i, (result, kept) in zip(first_pass, results):
             statuses[i] = result.status
             api_calls += result.api_calls
             # A section that only produced unusable questions (answer not in
             # its options, etc.) still has content: let the top-up round ask again.
             if result.questions or result.dropped_invalid:
                 answered.add(i)
-            per_section[i] = drop_avoided(i, result.questions)
+            per_section[i] = kept
 
         # Refused slides aren't failures. If every other slide sent to Claude
         # failed transiently (connection, timeout, overload, rate limit, 5xx)
@@ -360,12 +425,13 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
                 len(attempted),
             )
             outcome = "503 (all transient failures)"
-            return _ai_unavailable_response()
+            raise ServiceError(503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE)
 
         # Give-away check: questions whose correct answer stands out by length
         # or by repeating the stem get their options rewritten in ONE batched
         # call. Still-flagged ones are kept while under 20% of the deck, else
         # dropped (the top-up round below can replace them).
+        jobs.set_stage("checking_quality")
         first = [(i, q) for i in range(len(slides)) for q in per_section[i]]
         generated.extend(q for _, q in first)
         budget = flagged_budget(min(target, total_capacity))
@@ -378,6 +444,7 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
         for (i, _), question in zip(first, repair.questions):
             if question is not None:
                 per_section[i].append(question)
+        jobs.set_questions(sum(len(questions) for questions in per_section.values()))
 
         # 3. One top-up round if short of the target: sections that produced
         #    questions but are below capacity are asked for NEW questions
@@ -398,14 +465,18 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
                     total, target, target - total,
                     ", ".join(f"slide {slides[i].slide_number}={topup[i]}" for i in topup_sections),
                 )
-                results = run_in_order(
-                    lambda i: generate_questions_for_slide(
+                jobs.set_stage("topping_up")
+                jobs.top_up_calls(len(topup_sections))
+
+                def top_up_section(i: int):
+                    result = generate_questions_for_slide(
                         client, slides[i].slide_number, slides[i].text, topup[i],
                         avoid_questions=[q["question_text"] for q in per_section[i]] + avoid_in_prompt[i],
-                    ),
-                    topup_sections,
-                    MAX_CONCURRENT_AI_CALLS,
-                )
+                    )
+                    jobs.top_up_done()
+                    return result
+
+                results = run_in_order(top_up_section, topup_sections, MAX_CONCURRENT_AI_CALLS)
                 accepted = [q for questions in per_section.values() for q in questions]
                 for i, result in zip(topup_sections, results):
                     api_calls += result.api_calls
@@ -433,13 +504,17 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
                             budget_left -= 1
                         per_section[i].append(question)
                         accepted.append(question)
+                        jobs.add_questions(1)
+    except jobs.JobCancelled:
+        outcome = "cancelled"
+        raise
     except AIServiceUnavailableError as exc:
         # Account-level failure (quota exhausted, bad key): every remaining
         # slide would fail the same way, so stop and report the outage
         # instead of returning an empty result that looks like "no content".
         logger.error("AI question generation unavailable: %s", exc)
         outcome = "503 (account-level error)"
-        return _ai_unavailable_response()
+        raise ServiceError(503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE)
     finally:
         logger.info(
             "generate-questions: %d sections, %d usable, target %d, %d calls (%d top-up, %d repair), "
@@ -450,6 +525,7 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
         )
 
     # Section order, first-pass questions before top-up ones; never above target.
+    jobs.set_stage("finishing")
     all_questions = [q for i in range(len(slides)) for q in per_section[i]][:target]
 
     # Balanced correct-answer letters across the deck (seeded per request).
@@ -461,6 +537,7 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
             flagged, repaired, dropped_giveaways, exceptions,
         ))
 
+    jobs.set_questions(len(all_questions))
     content_limited = len(all_questions) < target
     if content_limited:
         logger.info(
@@ -476,3 +553,82 @@ def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user
         requested_count=target,
         content_limited=content_limited,
     )
+
+
+# --- background jobs ------------------------------------------------------
+# Same work as /parse and /generate-questions, run in a background thread
+# with live progress (utils/jobs.py). The sync endpoints above are unchanged.
+
+
+@app.exception_handler(jobs.TooManyJobs)
+async def _too_many_jobs(_request, _exc):
+    return JSONResponse(
+        status_code=429,
+        content={
+            "detail": f"You already have {jobs.MAX_RUNNING_JOBS_PER_USER} jobs running. "
+                      "Wait for one to finish or cancel it.",
+            "code": "TOO_MANY_JOBS",
+        },
+    )
+
+
+def _as_job(work):
+    """Turns a ServiceError from the shared work into a failed job with the same code."""
+    def run():
+        try:
+            return work()
+        except ServiceError as exc:
+            raise jobs.JobFailed(exc.code, exc.message)
+    return run
+
+
+def _accepted(job: jobs.Job) -> JSONResponse:
+    return JSONResponse(status_code=202, content={"job_id": job.id})
+
+
+@app.post("/parse/jobs", status_code=202)
+async def parse_job(file: UploadFile = File(...), user_id: str = Depends(require_user)):
+    ext, file_type, is_legacy = _upload_type(file)
+    job = jobs.store.create(user_id, "parse")
+    try:
+        tmp_dir, upload_path = await _save_upload(file, ext)
+    except BaseException:
+        jobs.store.discard(job)
+        raise
+    jobs.run(
+        job,
+        _as_job(lambda: run_parse(upload_path, file.filename, file_type, is_legacy)),
+        on_exit=lambda: shutil.rmtree(tmp_dir, ignore_errors=True),
+    )
+    return _accepted(job)
+
+
+@app.post("/generate-questions/jobs", status_code=202)
+def generate_questions_job(parsed: ParsedFileIn, user_id: str = Depends(require_user)):
+    job = jobs.store.create(user_id, "generate")
+    try:
+        check_generate_limit(user_id)  # counts toward the same hourly limit
+    except HTTPException:
+        jobs.store.discard(job)
+        raise
+    jobs.run(job, _as_job(lambda: run_generation(parsed).model_dump(mode="json")))
+    return _accepted(job)
+
+
+def _own_job(job_id: str, user_id: str) -> jobs.Job:
+    job = jobs.store.get(user_id, job_id)
+    if job is None:  # unknown, expired, lost in a restart, or someone else's
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return job
+
+
+@app.get("/jobs/{job_id}")
+async def get_job(job_id: str, user_id: str = Depends(require_user)):
+    return jobs.store.snapshot(_own_job(job_id, user_id))
+
+
+@app.delete("/jobs/{job_id}")
+async def cancel_job(job_id: str, user_id: str = Depends(require_user)):
+    job = _own_job(job_id, user_id)
+    jobs.store.cancel(job)
+    return jobs.store.snapshot(job)

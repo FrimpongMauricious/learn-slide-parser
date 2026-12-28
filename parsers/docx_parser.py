@@ -12,6 +12,7 @@ utils.image_understanding.process_sections.
 from docx import Document
 from docx.oxml.ns import qn
 
+from utils import jobs
 from utils.image_understanding import ImageRef
 
 PARAGRAPHS_PER_CHUNK = 10  # fallback chunk size when no breaks/headings exist
@@ -60,7 +61,12 @@ def parse_docx(file_path: str) -> list[dict]:
     paragraphs = [p for p in document.paragraphs]
 
     # Per paragraph, in order: its stripped text and the images it references.
-    items = [(p.text.strip(), _paragraph_images(p, document), p) for p in paragraphs]
+    # Job progress counts paragraphs read.
+    jobs.pages_found(len(paragraphs))
+    items = []
+    for p in paragraphs:
+        items.append((p.text.strip(), _paragraph_images(p, document), p))
+        jobs.page_done()
     image_counter = 0
 
     def image_refs(blobs):

@@ -20,6 +20,7 @@ import anthropic
 from dotenv import load_dotenv
 
 from utils.question_normalizer import normalize_question
+from utils.concurrency import ai_slot
 
 load_dotenv()
 
@@ -347,16 +348,17 @@ def generate_questions_for_slide(
         api_calls += 1
         started = time.perf_counter()
         try:
-            response = client.messages.create(
-                model=MODEL,
-                max_tokens=MAX_OUTPUT_TOKENS,
-                system=SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": content}],
-                output_config={
-                    "effort": "medium",
-                    "format": {"type": "json_schema", "schema": QUESTIONS_SCHEMA},
-                },
-            )
+            with ai_slot():
+                response = client.messages.create(
+                    model=MODEL,
+                    max_tokens=MAX_OUTPUT_TOKENS,
+                    system=SYSTEM_PROMPT,
+                    messages=[{"role": "user", "content": content}],
+                    output_config={
+                        "effort": "medium",
+                        "format": {"type": "json_schema", "schema": QUESTIONS_SCHEMA},
+                    },
+                )
             logger.info(
                 "Slide %d: Claude call %d took %.2fs.", slide_number, api_calls, time.perf_counter() - started
             )
