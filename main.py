@@ -27,7 +27,7 @@ from utils.answer_quality import (
     question_flags,
     request_rng,
 )
-from utils import jobs
+from utils import jobs, memory
 from utils.auth import check_generate_limit, require_user
 from utils.concurrency import MAX_CONCURRENT_AI_CALLS, run_in_order
 from utils.image_understanding import process_sections
@@ -133,11 +133,27 @@ class ServiceError(Exception):
 AI_UNAVAILABLE_MESSAGE = "AI question generation is temporarily unavailable."
 
 
+# Errors the sync endpoints return with their code (others keep the plain
+# {"detail"} body they always had).
+CODED_ERRORS = {"FILE_TOO_LARGE", "FILE_TOO_COMPLEX"}
+
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+
 def _service_error_response(exc: ServiceError) -> JSONResponse:
     """The sync endpoints' response for a ServiceError, exactly as before jobs existed."""
     if exc.code == "AI_UNAVAILABLE":
         return _ai_unavailable_response()
+    if exc.code in CODED_ERRORS:
+        return JSONResponse(status_code=exc.status, content={"detail": exc.message, "code": exc.code})
     raise HTTPException(status_code=exc.status, detail=exc.message)
+
+
+@app.exception_handler(ServiceError)
+async def _service_error(_request, exc: ServiceError):
+    """A ServiceError raised before work starts (e.g. FILE_TOO_LARGE while saving)."""
+    return JSONResponse(status_code=exc.status, content={"detail": exc.message, "code": exc.code})
 
 
 def _upload_type(file: UploadFile) -> tuple[str, str, bool]:
@@ -173,9 +189,19 @@ async def _save_upload(file: UploadFile, ext: str) -> tuple[str, str]:
     tmp_dir = tempfile.mkdtemp(prefix="slide_parser_")
     try:
         upload_path = os.path.join(tmp_dir, f"upload{ext}")
-        contents = await file.read()
+        # Copied in chunks (never the whole file in memory), stopping as soon
+        # as it passes the size limit.
+        limit = MAX_UPLOAD_MB * 1024 * 1024
+        written = 0
         with open(upload_path, "wb") as tmp_file:
-            tmp_file.write(contents)
+            while chunk := await file.read(UPLOAD_CHUNK_BYTES):
+                written += len(chunk)
+                if written > limit:
+                    raise ServiceError(
+                        413, "FILE_TOO_LARGE",
+                        f"This file is larger than {MAX_UPLOAD_MB} MB. Please upload a smaller file.",
+                    )
+                tmp_file.write(chunk)
     except BaseException:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
@@ -193,6 +219,8 @@ def run_parse(upload_path: str, filename: str | None, file_type: str, is_legacy:
     stats: dict = {}
     slides: list[dict] = []
     outcome = "error"
+    tracking = memory.track()  # peak RSS for the summary line (and the memory limit)
+    tracker = tracking.__enter__()
     try:
         jobs.set_stage("reading")
         jobs.set_unit(PAGE_UNITS[file_type])
@@ -206,6 +234,9 @@ def run_parse(upload_path: str, filename: str | None, file_type: str, is_legacy:
     except jobs.JobCancelled:
         outcome = "cancelled"
         raise
+    except memory.FileTooComplex:
+        outcome = "422 (memory limit)"
+        raise ServiceError(422, "FILE_TOO_COMPLEX", memory.FILE_TOO_COMPLEX_MESSAGE)
     except HTTPException:
         raise
     except AIServiceUnavailableError as exc:
@@ -218,13 +249,14 @@ def run_parse(upload_path: str, filename: str | None, file_type: str, is_legacy:
         outcome = "422"
         raise ServiceError(422, "PARSE_FAILED", f"Failed to parse file '{filename}': {exc}")
     finally:
+        tracking.__exit__(None, None, None)
         logger.info(
             "parse: %s, %d sections, %d images (%d skipped, %d OCR, %d vision calls), "
-            "OCR %.1fs, vision %.1fs, %.1fs total, %s",
+            "OCR %.1fs, vision %.1fs, %.1fs total, peak memory %.0f MB, %s",
             file_type, len(slides), stats.get("images", 0), stats.get("images_skipped", 0),
             stats.get("images_ocr", 0), stats.get("vision_calls", 0),
             stats.get("ocr_seconds", 0.0), stats.get("vision_seconds", 0.0),
-            time.perf_counter() - started, outcome,
+            time.perf_counter() - started, tracker.peak_mb, outcome,
         )
 
     return {

@@ -21,6 +21,12 @@ def parse_pptx(file_path: str) -> list[dict]:
     """Return a list of {slide_number, parts} dicts, one per slide, in order."""
     presentation = Presentation(file_path)
     sections = []
+    # Pre-scan: picture shapes, counted without decoding (the bytes are already
+    # in memory with the package), so the job knows its image count up front.
+    jobs.images_expected(sum(
+        1 for slide in presentation.slides for shape in slide.shapes
+        if not shape.has_text_frame and _picture_blob(shape)
+    ))
     jobs.pages_found(len(presentation.slides))
 
     for index, slide in enumerate(presentation.slides, start=1):

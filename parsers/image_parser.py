@@ -11,6 +11,7 @@ def parse_image(file_path: str) -> list[dict]:
     """Return a single-item list of {slide_number, parts} for the whole image."""
     with open(file_path, "rb") as image_file:
         data = image_file.read()
+    jobs.images_expected(1)
     jobs.pages_found(1)
     jobs.page_done()
     return [{"slide_number": 1, "parts": [ImageRef(data, source="uploaded image", standalone=True)]}]

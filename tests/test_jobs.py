@@ -656,3 +656,151 @@ def test_finished_jobs_are_not_timed_out(api, client, fresh_jobs):
     _wait(client, job_id)
     fresh_jobs.clock_control.now += jobs.MAX_RUNTIME_SECONDS + 1
     assert client.get(f"/jobs/{job_id}", headers=auth_headers()).json()["status"] == "done"
+
+
+# --- image pre-scan -----------------------------------------------------------
+
+def _rows(history, job_id):
+    return [h for h in history if h[0] == job_id]
+
+
+def _first_page_row(rows):
+    """The first update in which a page count is reported."""
+    return next(r for r in rows if r[6]["pages_total"] > 0)
+
+
+def _images_totals_after_prescan(rows):
+    first = next(i for i, r in enumerate(rows) if r[6]["pages_total"] > 0)
+    return [r[6]["images_total"] for r in rows[first:]]
+
+
+def test_images_total_is_set_before_the_first_page_is_reported(client, fresh_jobs, vision, tmp_path):
+    response = client.post("/parse/jobs", files={"file": ("notes.pdf", _pdf(tmp_path, pages=3, image_pages=(2, 3)))},
+                           headers=auth_headers())
+    job_id = response.json()["job_id"]
+    done = _wait(client, job_id)
+    rows = _rows(fresh_jobs.history, job_id)
+    first = _first_page_row(rows)
+    assert first[6]["images_total"] == 2 and first[6]["pages_done"] == 0
+    assert _images_totals_after_prescan(rows) == [2] * len(_images_totals_after_prescan(rows))
+    assert done["detail"]["images_total"] == done["detail"]["images_done"] == 2
+
+
+def test_images_total_is_0_for_a_text_only_file(client, fresh_jobs, vision, tmp_path):
+    response = client.post("/parse/jobs", files={"file": ("notes.pdf", _pdf(tmp_path, pages=3, image_pages=()))},
+                           headers=auth_headers())
+    job_id = response.json()["job_id"]
+    done = _wait(client, job_id)
+    assert _first_page_row(_rows(fresh_jobs.history, job_id))[6]["images_total"] == 0
+    assert set(_images_totals_after_prescan(_rows(fresh_jobs.history, job_id))) == {0}
+    assert done["detail"]["images_total"] == done["detail"]["images_done"] == 0
+
+
+def test_images_total_drops_when_repeated_images_are_skipped(client, fresh_jobs, vision, tmp_path):
+    # Pages 1-3: text + the same logo (skipped as repeated). Page 4: text + a
+    # real picture. Page 5: almost no text, so it is rendered whole (1 image).
+    pdf = fitz.open()
+    logo = _png(400, 300, seed=99)
+    for n in range(1, 6):
+        page = pdf.new_page()
+        if n < 5:
+            page.insert_textbox(fitz.Rect(72, 72, 540, 200), " ".join([f"page{n}word"] * 30))
+        page.insert_image(fitz.Rect(72, 220, 372, 445), stream=logo if n <= 3 else _png(seed=n))
+    path = tmp_path / "logos.pdf"
+    pdf.save(path)
+
+    response = client.post("/parse/jobs", files={"file": ("logos.pdf", path.read_bytes())}, headers=auth_headers())
+    job_id = response.json()["job_id"]
+    done = _wait(client, job_id)
+    totals = _images_totals_after_prescan(_rows(fresh_jobs.history, job_id))
+    assert totals[0] == 5                      # pre-scan: 3 logos + 1 picture + 1 rendered page
+    assert totals[-1] == 2                     # what was actually read
+    assert totals == sorted(totals, reverse=True)  # only ever goes down
+    assert done["detail"]["images_done"] == 2
+    assert all(r[6]["images_done"] <= r[6]["images_total"] for r in _rows(fresh_jobs.history, job_id))
+
+
+def _pptx_with_pictures(count):
+    import io
+    from pptx import Presentation
+    from pptx.util import Inches
+    presentation = Presentation()
+    for n in range(count):
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        slide.shapes.add_picture(io.BytesIO(_png(seed=n)), Inches(1), Inches(1))
+    presentation.slides.add_slide(presentation.slide_layouts[1]).shapes.title.text = "Text only"
+    buffer = io.BytesIO()
+    presentation.save(buffer)
+    return buffer.getvalue()
+
+
+def _docx_with_pictures(count):
+    import io
+    from docx import Document
+    document = Document()
+    for n in range(count):
+        document.add_paragraph(f"Paragraph {n}.")
+        document.add_picture(io.BytesIO(_png(seed=n)))
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("name, data, expected", [
+    ("deck.pptx", _pptx_with_pictures(2), 2),
+    ("notes.docx", _docx_with_pictures(3), 3),
+    ("photo.png", _png(), 1),
+], ids=["pptx", "docx", "image"])
+def test_prescan_counts_images_for_each_file_type(client, fresh_jobs, vision, name, data, expected):
+    response = client.post("/parse/jobs", files={"file": (name, data)}, headers=auth_headers())
+    job_id = response.json()["job_id"]
+    done = _wait(client, job_id)
+    assert _first_page_row(_rows(fresh_jobs.history, job_id))[6]["images_total"] == expected
+    assert done["detail"]["images_total"] == done["detail"]["images_done"] == expected
+
+
+def _in_job(fn):
+    store = jobs.JobStore()
+    job = store.create("u", "parse")
+    saved = jobs.store
+    jobs.store = store
+    token = jobs._current.set(job)
+    try:
+        fn()
+    finally:
+        jobs._current.reset(token)
+        jobs.store = saved
+    return job
+
+
+def test_images_total_never_goes_up_after_the_prescan():
+    def work():
+        jobs.images_expected(2)
+        jobs.images_found(5)   # more than the pre-scan: not allowed to rise
+        jobs.images_done(5)
+
+    job = _in_job(work)
+    assert job.detail["images_total"] == 2 and job.detail["images_done"] == 2
+
+
+def test_images_total_drops_to_the_40_image_limit(vision, monkeypatch):
+    from test_image_understanding import _ref, _section
+    monkeypatch.setattr(iu, "ocr_image", lambda image: ("", 0, 0.8))
+
+    def work():
+        jobs.images_expected(45)
+        iu.process_sections([_section(*[_ref(_png(200 + i, 160, seed=i)) for i in range(45)])])
+
+    job = _in_job(work)
+    assert job.detail["images_total"] == iu.MAX_KEPT_IMAGES_PER_FILE == 40
+    assert job.detail["images_done"] == 40
+
+
+def test_all_images_skipped_drops_images_total_to_0(vision):
+    from test_image_understanding import _blank_png, _ref, _section
+
+    def work():
+        jobs.images_expected(3)
+        iu.process_sections([_section("Text", *[_ref(_blank_png()) for _ in range(3)])])  # all under 2 KB
+
+    assert _in_job(work).detail["images_total"] == 0

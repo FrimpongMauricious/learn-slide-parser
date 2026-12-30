@@ -24,14 +24,17 @@ A failed vision call is logged and that image is skipped. Account-level errors
 as in question generation.
 """
 import base64
+import gc
 import hashlib
 import io
+import math
 import logging
 import os
 import re
 import time
 from collections import Counter
 from dataclasses import dataclass
+from typing import Callable
 
 import anthropic
 import numpy as np
@@ -40,7 +43,8 @@ from PIL import Image, UnidentifiedImageError
 
 from utils import question_generator as qg
 from utils import jobs as job_progress
-from utils.concurrency import MAX_CONCURRENT_AI_CALLS, MAX_OCR_WORKERS, ai_slot, ocr_slot, run_in_order
+from utils import memory
+from utils.concurrency import MAX_CONCURRENT_AI_CALLS, MAX_OCR_WORKERS, VISION_CONCURRENCY, ai_slot, ocr_slot, run_in_order
 
 logger = logging.getLogger(__name__)
 
@@ -76,9 +80,15 @@ DIAGRAM_MIN_NON_TEXT_INK = 0.60
 EMBEDDED_TEXT_MIN_WORDS = 40
 EMBEDDED_TEXT_MAX_NON_TEXT_INK = 0.35   # strictly under this
 
+# Images are read one small batch at a time and shrunk first, so memory stays
+# flat however many images a file has.
+MAX_OCR_SIDE = 1600              # px, longest side, before OCR
+MAX_KEPT_IMAGES_PER_FILE = 40    # images read per file; the rest are skipped (logged)
+
 # Vision limits.
 MAX_VISION_CALLS_PER_FILE = 10
-MAX_VISION_SIDE = 1024
+MAX_VISION_SIDE = 1280           # px, longest side, sent as JPEG
+VISION_JPEG_QUALITY = 80
 VISION_MAX_TOKENS = 2000
 
 VISION_SYSTEM_PROMPT = """You describe images from lecture material so that quiz questions can be written about them.
@@ -153,11 +163,24 @@ def neutralize_description(description: str) -> str:
 
 @dataclass
 class ImageRef:
-    """An image found in a document, in its place among a section's parts."""
-    data: bytes
+    """An image found in a document, in its place among a section's parts.
+
+    Either `data` (the encoded image, for formats that already hold it in
+    memory: PPTX, DOCX, uploads) or a `loader` that produces it on demand
+    (PDF images and rendered pages), so a file's images are never all in
+    memory at once. A loader returns encoded bytes or a PIL image. Loader refs
+    give their size up front (width, height, nbytes) and a `key` that is the
+    same for repeats of the same image, for the decorative-image filters.
+    """
+    data: bytes | None
     source: str                   # for logs, e.g. "page 3 image 2"
     standalone: bool = False      # the uploaded file itself is this image
     rendered_page: bool = False   # a whole PDF page rendered to an image (e.g. a scan)
+    loader: Callable[[], "bytes | Image.Image"] | None = None
+    width: int | None = None
+    height: int | None = None
+    nbytes: int | None = None     # None: no byte-size filter (e.g. rendered pages)
+    key: str | None = None
 
 
 @dataclass
@@ -172,30 +195,68 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _open_image(data: bytes) -> Image.Image | None:
+def _key(ref: ImageRef) -> str:
+    return ref.key or _sha256(ref.data)
+
+
+def _measure(ref: ImageRef) -> bool:
+    """Fills width/height/nbytes from the encoded header (no decode). False if unreadable."""
+    if ref.data is None:
+        return True  # loader refs come with their size
+    ref.nbytes = len(ref.data)
     try:
-        image = Image.open(io.BytesIO(data))
-        image.load()
-        return image
+        with Image.open(io.BytesIO(ref.data)) as image:  # reads the header only
+            ref.width, ref.height = image.size
     except (UnidentifiedImageError, OSError, ValueError):
-        return None
+        return False
+    return True
 
 
-def _skip_reason(ref: ImageRef, image: Image.Image | None, state: _FileState) -> str | None:
-    """Why this image should be skipped as tiny/decorative, or None to keep it."""
-    if image is None:
+def _skip_reason(ref: ImageRef, state: _FileState) -> str | None:
+    """Why this image should be skipped as tiny/decorative, or None to keep it.
+
+    Uses only sizes known without decoding the image.
+    """
+    if not _measure(ref):
         return "unreadable image format"
     if ref.standalone:
         return None  # the user uploaded this image on purpose
-    if len(ref.data) < MIN_IMAGE_BYTES:
-        return f"under {MIN_IMAGE_BYTES // 1024} KB ({len(ref.data)} bytes)"
-    width, height = image.size
-    if width < MIN_IMAGE_SIDE or height < MIN_IMAGE_SIDE:
-        return f"smaller than {MIN_IMAGE_SIDE}x{MIN_IMAGE_SIDE} px ({width}x{height})"
-    repeats = state.hash_counts[_sha256(ref.data)]
+    if ref.nbytes is not None and ref.nbytes < MIN_IMAGE_BYTES:
+        return f"under {MIN_IMAGE_BYTES // 1024} KB ({ref.nbytes} bytes)"
+    if ref.width is not None and (ref.width < MIN_IMAGE_SIDE or ref.height < MIN_IMAGE_SIDE):
+        return f"smaller than {MIN_IMAGE_SIDE}x{MIN_IMAGE_SIDE} px ({ref.width}x{ref.height})"
+    repeats = state.hash_counts[_key(ref)]
     if repeats >= MIN_REPEATS_FOR_LOGO:
         return f"repeated {repeats} times in the file (logo/decoration)"
     return None
+
+
+def load_image(ref: ImageRef, max_side: int = MAX_OCR_SIDE) -> Image.Image | None:
+    """Decodes one image, shrunk so its longest side is at most max_side. None if unreadable.
+
+    JPEGs are decoded directly at a reduced scale (draft mode), so a large
+    photo never exists in memory at full size.
+    """
+    try:
+        source = ref.loader() if ref.loader is not None else ref.data
+        if isinstance(source, Image.Image):
+            image = source
+        else:
+            image = Image.open(io.BytesIO(source))
+            if image.format == "JPEG" and max(image.size) > max_side:
+                # Ask for the target size at the image's own aspect ratio: the
+                # decoder then picks the smallest 1/2, 1/4 or 1/8 scale that
+                # still covers it.
+                factor = max_side / max(image.size)
+                image.draft("RGB", (math.ceil(image.width * factor), math.ceil(image.height * factor)))
+            del source
+        image.load()
+    except (UnidentifiedImageError, OSError, ValueError, RuntimeError) as exc:
+        logger.info("%s: unreadable image (%s).", ref.source, exc)
+        return None
+    if max(image.size) > max_side:
+        image.thumbnail((max_side, max_side))
+    return image
 
 
 def _to_rgb(image: Image.Image) -> Image.Image:
@@ -268,11 +329,16 @@ def route_image(words: int, non_text_ink: float, rendered_page: bool) -> tuple[s
 
 
 def _prepare_for_vision(image: Image.Image) -> bytes:
-    """PNG bytes with the longest side at most MAX_VISION_SIDE px."""
-    prepared = _to_rgb(image).copy()
+    """JPEG bytes (quality VISION_JPEG_QUALITY), longest side at most MAX_VISION_SIDE px."""
+    prepared = _to_rgb(image)
+    if prepared is image:
+        prepared = image.copy()
+    if prepared.mode != "RGB":
+        prepared = prepared.convert("RGB")
     prepared.thumbnail((MAX_VISION_SIDE, MAX_VISION_SIDE))
     buffer = io.BytesIO()
-    prepared.save(buffer, format="PNG")
+    prepared.save(buffer, format="JPEG", quality=VISION_JPEG_QUALITY)
+    prepared.close()
     return buffer.getvalue()
 
 
@@ -294,7 +360,7 @@ def describe_image(client: anthropic.Anthropic, image: Image.Image, source: str)
         AIServiceUnavailableError: on account-level errors (auth, billing,
             model not found). Other failures are logged and return None.
     """
-    png = _prepare_for_vision(image)
+    jpeg = _prepare_for_vision(image)
     started = time.perf_counter()
     try:
         with ai_slot():
@@ -309,8 +375,8 @@ def describe_image(client: anthropic.Anthropic, image: Image.Image, source: str)
                             "type": "image",
                             "source": {
                                 "type": "base64",
-                                "media_type": "image/png",
-                                "data": base64.standard_b64encode(png).decode("ascii"),
+                                "media_type": "image/jpeg",
+                                "data": base64.standard_b64encode(jpeg).decode("ascii"),
                             },
                         },
                         {"type": "text", "text": "Describe this image as instructed."},
@@ -342,7 +408,7 @@ def describe_image(client: anthropic.Anthropic, image: Image.Image, source: str)
 class _ImageJob:
     """One kept image moving through OCR and (maybe) vision."""
     ref: ImageRef
-    image: Image.Image
+    image: Image.Image | None = None  # only while its batch is being read
     ocr_text: str = ""
     words: int = 0
     non_text_ink: float = 1.0
@@ -350,6 +416,16 @@ class _ImageJob:
     vision_slot: int = 0
     text: str | None = None       # what goes into the section
     how: str | None = None        # "ocr", "vision" or None
+
+
+def _load_and_ocr(job: _ImageJob) -> None:
+    memory.check(f"before {job.ref.source}")
+    job.image = load_image(job.ref)
+    if job.image is None:
+        job.how = "unreadable"
+        job_progress.image_ocr_done()
+        return
+    _run_ocr(job)
 
 
 def _run_ocr(job: _ImageJob) -> None:
@@ -389,6 +465,12 @@ def _run_vision(job: _ImageJob, client: anthropic.Anthropic) -> None:
     job_progress.images_done()
 
 
+def _free(job: _ImageJob) -> None:
+    if job.image is not None:
+        job.image.close()
+        job.image = None
+
+
 def process_sections(sections: list[dict], stats: dict | None = None) -> list[dict]:
     """Resolve each section's parts into the /parse slide shape.
 
@@ -397,70 +479,93 @@ def process_sections(sections: list[dict], stats: dict | None = None) -> list[di
 
     Text parts are joined with newlines exactly as the parsers did before
     images were supported, so sections without usable images are unchanged.
-    OCR runs on up to MAX_OCR_WORKERS images at once and vision calls on up
-    to MAX_CONCURRENT_AI_CALLS; results are placed in document order. If
-    `stats` is given it is filled with counts and timings for logging.
+
+    Images are streamed: after a filter that needs no decoding, they are read
+    in document order, a batch of max(OCR_CONCURRENCY, VISION_CONCURRENCY) at
+    a time: decode (shrunk to MAX_OCR_SIDE), OCR, route, describe (vision),
+    then only the text is kept and the images are freed before the next
+    batch. At most MAX_KEPT_IMAGES_PER_FILE images are read. If `stats` is
+    given it is filled with counts and timings for logging.
 
     Raises:
         AIServiceUnavailableError: on an account-level error from a vision
             call; vision calls not yet started are cancelled.
+        memory.FileTooComplex: when memory use goes over memory.MAX_RSS_MB.
     """
-    state = _FileState(hash_counts=Counter(
-        _sha256(part.data)
-        for section in sections
-        for part in section["parts"]
-        if isinstance(part, ImageRef)
-    ))
+    refs = [part for section in sections for part in section["parts"] if isinstance(part, ImageRef)]
+    for ref in refs:
+        if ref.data is not None and ref.key is None:
+            ref.key = _sha256(ref.data)
+    state = _FileState(hash_counts=Counter(_key(ref) for ref in refs))
 
-    # 1. Filter, in document order.
+    # 1. Filter, in document order, from sizes known without decoding.
     jobs_by_part: dict[int, _ImageJob] = {}
-    skipped = 0
-    for section in sections:
-        for part in section["parts"]:
-            if not isinstance(part, ImageRef):
-                continue
-            image = _open_image(part.data)
-            reason = _skip_reason(part, image, state)
-            if reason:
-                skipped += 1
-                logger.info("%s: skipped image (%s).", part.source, reason)
-            else:
-                jobs_by_part[id(part)] = _ImageJob(part, image)
+    skipped = over_cap = 0
+    for ref in refs:
+        reason = _skip_reason(ref, state)
+        if reason:
+            skipped += 1
+            logger.info("%s: skipped image (%s).", ref.source, reason)
+        elif len(jobs_by_part) >= MAX_KEPT_IMAGES_PER_FILE:
+            over_cap += 1
+        else:
+            jobs_by_part[id(ref)] = _ImageJob(ref)
+    if over_cap:
+        logger.info(
+            "Image limit of %d per file reached: %d more image(s) not read.", MAX_KEPT_IMAGES_PER_FILE, over_cap
+        )
     jobs = list(jobs_by_part.values())
 
     # Job progress: each kept image is 2 units, its OCR and its resolution
     # (OCR text kept, or the vision description done).
+    # Always reported, even 0, so a pre-scan count drops to the real number.
+    job_progress.images_found(len(jobs))
     if jobs:
         job_progress.set_stage("reading_images")
-        job_progress.images_found(len(jobs))
 
-    # 2. OCR, concurrently.
-    ocr_started = time.perf_counter()
-    run_in_order(_run_ocr, jobs, MAX_OCR_WORKERS)
-    ocr_wall_seconds = time.perf_counter() - ocr_started
-
-    # 3. Decide OCR vs vision, in document order, so the per-file vision cap
-    #    always goes to the first figures in the document.
+    # 2. Stream through the images, one batch at a time. The vision cap goes
+    #    to the first figures in document order (batches run in order).
+    batch_size = max(MAX_OCR_WORKERS, VISION_CONCURRENCY)
     vision_jobs: list[_ImageJob] = []
-    for job in jobs:
-        route, reason = route_image(job.words, job.non_text_ink, job.ref.rendered_page)
-        logger.info("%s: %s (%s).", job.ref.source, "OCR" if route == "ocr" else "vision", reason)
-        if route == "ocr":
-            job.text, job.how = job.ocr_text, "ocr"
-        elif len(vision_jobs) >= MAX_VISION_CALLS_PER_FILE:
-            _set_fallback(job, f"vision cap of {MAX_VISION_CALLS_PER_FILE} calls per file reached")
-        elif _get_client(state) is None:
-            _set_fallback(job, "no Claude API key configured")
-        else:
-            job.vision_slot = len(vision_jobs) + 1
-            vision_jobs.append(job)
+    ocr_wall_seconds = vision_wall_seconds = 0.0
+    try:
+        for start in range(0, len(jobs), batch_size):
+            batch = jobs[start:start + batch_size]
 
-    job_progress.images_done(len(jobs) - len(vision_jobs))  # resolved without vision
+            ocr_started = time.perf_counter()
+            run_in_order(_load_and_ocr, batch, MAX_OCR_WORKERS)
+            ocr_wall_seconds += time.perf_counter() - ocr_started
 
-    # 4. Vision calls, concurrently.
-    vision_started = time.perf_counter()
-    run_in_order(lambda job: _run_vision(job, state.client), vision_jobs, MAX_CONCURRENT_AI_CALLS)
-    vision_wall_seconds = time.perf_counter() - vision_started
+            batch_vision: list[_ImageJob] = []
+            for job in batch:
+                if job.how == "unreadable":
+                    continue
+                route, reason = route_image(job.words, job.non_text_ink, job.ref.rendered_page)
+                logger.info("%s: %s (%s).", job.ref.source, "OCR" if route == "ocr" else "vision", reason)
+                if route == "ocr":
+                    job.text, job.how = job.ocr_text, "ocr"
+                elif len(vision_jobs) >= MAX_VISION_CALLS_PER_FILE:
+                    _set_fallback(job, f"vision cap of {MAX_VISION_CALLS_PER_FILE} calls per file reached")
+                elif _get_client(state) is None:
+                    _set_fallback(job, "no Claude API key configured")
+                else:
+                    job.vision_slot = len(vision_jobs) + 1
+                    vision_jobs.append(job)
+                    batch_vision.append(job)
+            job_progress.images_done(len(batch) - len(batch_vision))  # resolved without vision
+
+            vision_started = time.perf_counter()
+            run_in_order(lambda job: _run_vision(job, state.client), batch_vision, VISION_CONCURRENCY)
+            vision_wall_seconds += time.perf_counter() - vision_started
+
+            # Keep only the text: free this batch's images before the next.
+            for job in batch:
+                _free(job)
+            gc.collect()
+            memory.check(f"after image {start + len(batch)}/{len(jobs)}")
+    finally:
+        for job in jobs:
+            _free(job)
 
     # 5. Assemble, in document order.
     slides = []
@@ -489,8 +594,8 @@ def process_sections(sections: list[dict], stats: dict | None = None) -> list[di
 
     if stats is not None:
         stats.update(
-            images=len(jobs) + skipped,
-            images_skipped=skipped,
+            images=len(jobs) + skipped + over_cap,
+            images_skipped=skipped + over_cap,
             images_ocr=sum(job.how == "ocr" for job in jobs),
             vision_calls=len(vision_jobs),
             figures_described=sum(job.how == "vision" for job in jobs),

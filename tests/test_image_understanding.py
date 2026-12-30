@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import random
+import re
 import threading
 import time
 from unittest.mock import MagicMock
@@ -185,9 +186,11 @@ def test_diagram_uses_vision_with_resized_image(client, diagram_ocr, caplog):
     kwargs = client.messages.create.call_args.kwargs
     assert kwargs["model"] == qg.MODEL == "claude-haiku-5-5"
     image_block = kwargs["messages"][0]["content"][0]
+    assert image_block["source"]["media_type"] == "image/jpeg"
     sent = Image.open(io.BytesIO(base64.b64decode(image_block["source"]["data"])))
-    assert max(sent.size) == iu.MAX_VISION_SIDE
-    assert sent.size == (1024, 614)
+    assert sent.format == "JPEG"
+    assert max(sent.size) == iu.MAX_VISION_SIDE == 1280
+    assert sent.size == (1280, 768)
     assert any("slide 1 picture 1: vision call 1/10" in r.getMessage() for r in caplog.records)
 
 
@@ -287,8 +290,13 @@ def test_pdf_low_text_page_is_rendered_and_text_page_images_extracted(tmp_path):
     page2_images = [p for p in sections[1]["parts"] if isinstance(p, iu.ImageRef)]
     assert [i.source for i in page1_images] == ["page 1 image 1"]
     assert [i.source for i in page2_images] == ["page 2 (rendered)"]
-    width, height = Image.open(io.BytesIO(page2_images[0].data)).size
-    assert width == 1240 and height in (1754, 1755)  # A4 (595x842 pt) at 150 dpi
+    # Nothing is read until process_sections asks: no bytes held, just a loader.
+    assert page2_images[0].data is None and page2_images[0].loader is not None
+    assert page1_images[0].data is None and page1_images[0].width == 400
+    # A4 (595x842 pt) renders below 150 dpi so the longest side is MAX_OCR_SIDE.
+    width, height = iu.load_image(page2_images[0]).size
+    assert height == iu.MAX_OCR_SIDE == 1600 and width in (1130, 1131)
+    assert iu.load_image(page1_images[0]).size == (400, 300)
 
 
 def test_parse_response_keeps_fields_and_adds_image_fields(tmp_path, monkeypatch):
@@ -365,7 +373,7 @@ def test_vision_calls_run_concurrently_and_results_stay_in_document_order(client
 
     assert slides[0]["text"] == "A\n[Figure: Figure 300.]\n[Figure: Figure 310.]\nmid\n[Figure: Figure 320.]"
     assert slides[1]["text"] == "\n".join(f"[Figure: Figure {w}.]" for w in widths[3:])
-    assert 1 < tracker.peak <= iu.MAX_CONCURRENT_AI_CALLS == 5
+    assert 1 < tracker.peak <= iu.VISION_CONCURRENCY == 2  # VISION_CONCURRENCY default
 
 
 def test_vision_cap_goes_to_the_first_figures_in_document_order(client, diagram_ocr):
@@ -379,14 +387,14 @@ def test_vision_cap_goes_to_the_first_figures_in_document_order(client, diagram_
     assert slides[0]["text"] == "\n".join(f"[Figure: Figure {300 + i}.]" for i in range(10))
 
 
-def test_ocr_runs_concurrently_with_at_most_4_workers(client, monkeypatch):
+def test_ocr_runs_concurrently_with_at_most_ocr_concurrency_workers(client, monkeypatch):
     tracker = InFlight(lambda image: (f"text {image.size[0]}", 2, 0.9), delay=lambda image: 0.05)
     monkeypatch.setattr(iu, "ocr_image", tracker)
 
     iu.process_sections([_section(*[_ref(_png(300 + i, seed=i)) for i in range(8)])])
 
     assert tracker.calls == 8
-    assert 1 < tracker.peak <= iu.MAX_OCR_WORKERS == 4
+    assert 1 < tracker.peak <= iu.MAX_OCR_WORKERS == 2  # OCR_CONCURRENCY default
 
 
 def test_account_level_vision_error_cancels_pending_calls(client, diagram_ocr):
@@ -429,7 +437,7 @@ def test_parse_logs_a_summary_line(client, diagram_ocr, caplog):
     summary = [r.getMessage() for r in caplog.records if r.getMessage().startswith("parse:")]
     assert len(summary) == 1
     assert summary[0].startswith("parse: image, 1 sections, 1 images (0 skipped, 0 OCR, 1 vision calls), OCR ")
-    assert summary[0].endswith("s total, 200")
+    assert re.search(r"s total, peak memory \d+ MB, 200$", summary[0]), summary[0]
 
 
 def test_run_in_order_raises_the_real_error_not_a_cancellation():

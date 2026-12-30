@@ -174,12 +174,25 @@ words rendered at 150 dpi; PPTX pictures; DOCX body images, in document order):
   35% of their ink outside the text (e.g. a screenshot of a paragraph) use OCR too.
 - Other images are described by Claude (`claude-haiku-5-5`) and appended as
   `[Figure: ...]` (`figures_described` counts them). At most 10 descriptions per file;
-  images are downscaled to 1024 px on the longest side first.
+  each image is sent as a JPEG (quality 80) of at most 1280 px on the longest side.
+- **Memory:** images are read as a stream, never all at once. They are read in
+  document order, a small batch at a time (`max(OCR_CONCURRENCY, VISION_CONCURRENCY)`,
+  default 2). Each image is decoded already shrunk to at most 1600 px on the longest
+  side (large JPEGs decode directly at 1/2–1/8 scale; PDF pages render at a DPI that
+  keeps them within 1600 px). It is OCR'd, described if needed, and freed once its
+  text is kept. At most **40** images per file are read; the rest are skipped and
+  logged.
 - If an image isn't described (cap reached, call failed, no key, no educational
   content), its OCR text is kept, so OCR text is never lost.
 
 - **400** — unsupported file type (message lists the supported types).
 - **422** — the file could not be parsed (corrupted file, OCR failure, etc.).
+- **413** `{"detail": "...", "code": "FILE_TOO_LARGE"}` — the upload is over 20 MB
+  (`MAX_UPLOAD_MB`). Also returned by `POST /parse/jobs`, with no job created.
+- **422** `{"detail": "This file has too many large images. Try a smaller part of it.",
+  "code": "FILE_TOO_COMPLEX"}` — memory (this process plus its Tesseract
+  subprocesses) went over `MAX_RSS_MB` (default 420) while reading the file. The
+  request stops cleanly instead of the instance being killed.
 - **503** `AI_UNAVAILABLE` — account-level Claude error while describing images
   (invalid key, billing, model not found).
 
@@ -302,8 +315,8 @@ can show progress. The sync endpoints are unchanged. Same input and the same aut
   ```
   `status` is `running`, `done`, `failed` or `cancelled`. `result` (the sync endpoint's
   body) appears only when `done`; `error` (`{"code", "message"}`) only when `failed`.
-  Codes: `AI_UNAVAILABLE`, `AI_NOT_CONFIGURED`, `PARSE_FAILED`, `JOB_TIMEOUT`,
-  `INTERNAL_ERROR`.
+  Codes: `AI_UNAVAILABLE`, `AI_NOT_CONFIGURED`, `PARSE_FAILED`, `FILE_TOO_COMPLEX`,
+  `JOB_TIMEOUT`, `INTERNAL_ERROR`.
 - `DELETE /jobs/{job_id}` cancels: no new AI/OCR call starts for that job (calls
   already running may finish) and its status becomes `cancelled` at once.
 - Only the job's creator (token `sub`) can see or cancel it; anyone else gets **404**.
@@ -322,10 +335,18 @@ decreases, and `total` is set once and may grow once when a later stage adds wor
 `detail` gives the named counts behind `progress`, for display text:
 - Parse: `{"unit", "pages_done", "pages_total", "images_done", "images_total"}`.
   `unit` says what a "page" is: `"page"` (PDF), `"slide"` (PPTX/PPT), `"paragraph"`
-  (DOCX/DOC) or `"image"` (PNG/JPG upload). `images_total` counts the images kept
-  for reading (decorative ones are skipped) and is known from `reading_images` on.
-  `images_done` counts images fully handled (OCR, plus the description if one was
-  made).
+  (DOCX/DOC) or `"image"` (PNG/JPG upload). `images_total` is set by a quick pre-scan before the
+  first page is reported, so the app knows the image count from the start:
+  - PDF: one per page with under 15 words of text (rendered whole), otherwise its
+    distinct embedded images.
+  - PPTX: picture shapes. DOCX: inline images. Image upload: 1.
+  - 0 for a text-only file.
+
+  No image is decoded for the pre-scan. Afterwards `images_total` can only go
+  **down**, to the number actually read, when decorative, tiny or repeated images are
+  skipped or the 40-image limit applies. It never goes up. `images_done` counts
+  images fully handled (OCR, plus the description if one was made) and never exceeds
+  `images_total`.
 - Generate: `{"sections_done", "sections_total", "questions_kept", "target"}`. Top-up
   calls aren't counted as sections; they only add to `progress`. `questions_kept`
   can drop at `checking_quality`.
@@ -432,6 +453,20 @@ Notes:
 - LibreOffice isn't in the image, so legacy `.ppt`/`.doc` uploads return a `422`
   explaining that LibreOffice isn't installed. `.pptx`, `.docx`, `.pdf` and images work.
 - `.env` is never copied into the image; all secrets come from Render's environment.
+- **Memory (512 MB free instance):** the image sets these. Override them in Render's
+  environment if you move to a bigger instance:
+
+  | Variable             | Default | Meaning                                                        |
+  |----------------------|---------|----------------------------------------------------------------|
+  | `OCR_CONCURRENCY`    | 2       | Tesseract runs at once, process-wide                           |
+  | `VISION_CONCURRENCY` | 2       | Images held for vision calls at once, per file                 |
+  | `MAX_RSS_MB`         | 420     | Above this, a file fails with `FILE_TOO_COMPLEX`               |
+  | `MAX_UPLOAD_MB`      | 20      | Larger uploads get `413 FILE_TOO_LARGE`                        |
+  | `MALLOC_ARENA_MAX`   | 2       | Fewer glibc arenas: less fragmentation with many threads       |
+
+  The parse summary line logs `peak memory N MB`, and each job's end line logs its
+  peak. Set the log level to DEBUG to see memory at each job stage and after each
+  image batch. `python tests/memory_probe.py` measures a 24-photo PDF locally.
 
 To try the image locally (with Docker installed):
 

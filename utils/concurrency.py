@@ -1,5 +1,6 @@
 """Bounded, order-preserving concurrency for Claude calls and OCR."""
 import contextvars
+import os
 import threading
 from concurrent.futures import FIRST_EXCEPTION, CancelledError, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -12,9 +13,15 @@ from utils import jobs
 # background jobs share these slots. Tune here.
 MAX_CONCURRENT_AI_CALLS = 5
 
-# Most Tesseract OCR jobs at once, process-wide. pytesseract runs Tesseract
-# as a separate process, so threads give real parallelism without a process pool.
-MAX_OCR_WORKERS = 4
+# Most Tesseract OCR jobs at once, process-wide (OCR_CONCURRENCY). pytesseract
+# runs Tesseract as a separate process, so threads give real parallelism; each
+# one also costs memory (its image plus the Tesseract process), so the default
+# is low enough for a 512 MB instance.
+MAX_OCR_WORKERS = max(1, int(os.getenv("OCR_CONCURRENCY", "2")))
+
+# Images held in memory for vision at once, per file (VISION_CONCURRENCY).
+# Vision calls also take AI slots.
+VISION_CONCURRENCY = max(1, int(os.getenv("VISION_CONCURRENCY", "2")))
 
 _ai_slots = threading.BoundedSemaphore(MAX_CONCURRENT_AI_CALLS)
 _ocr_slots = threading.BoundedSemaphore(MAX_OCR_WORKERS)

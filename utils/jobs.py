@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from utils import memory
+
 logger = logging.getLogger(__name__)
 
 JOB_TTL_SECONDS = 15 * 60
@@ -80,6 +82,7 @@ class Job:
     finished_mono: float | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     detail: dict = field(default_factory=dict)
+    images_prescanned: bool = False  # detail.images_total came from the pre-scan
 
 
 def _initial_detail(kind: str) -> dict:
@@ -192,7 +195,8 @@ class JobStore:
             if job.status == RUNNING and change(job):
                 self._touch(job)
 
-    def finish(self, job: Job, status: str, result: Any = None, error: dict | None = None) -> None:
+    def finish(self, job: Job, status: str, result: Any = None, error: dict | None = None,
+               peak_mb: float | None = None) -> None:
         with self._lock:
             if job.status != RUNNING:  # cancelled meanwhile: keep that
                 return
@@ -202,10 +206,12 @@ class JobStore:
                 job.current = job.total
             self._touch(job)
             elapsed = self._elapsed(job)
+        memory_note = f", peak memory {peak_mb:.0f} MB" if peak_mb is not None else ""
         if error:
-            logger.info("Job %s %s in %.1fs at stage %s (%s).", job.id, status, elapsed, job.stage, error["code"])
+            logger.info("Job %s %s in %.1fs at stage %s (%s%s).", job.id, status, elapsed, job.stage,
+                        error["code"], memory_note)
         else:
-            logger.info("Job %s %s in %.1fs.", job.id, status, elapsed)
+            logger.info("Job %s %s in %.1fs%s.", job.id, status, elapsed, memory_note)
 
 
 store = JobStore()
@@ -216,19 +222,23 @@ _current: contextvars.ContextVar[Job | None] = contextvars.ContextVar("current_j
 def run(job: Job, work: Callable[[], Any], on_exit: Callable[[], None] | None = None) -> threading.Thread:
     """Runs work() in a background thread as `job`; its return value becomes the result."""
 
+    def execute():
+        try:
+            return DONE, work(), None
+        except JobCancelled:
+            return CANCELLED, None, None
+        except JobFailed as exc:
+            return FAILED, None, {"code": exc.code, "message": exc.message}
+        except Exception:
+            logger.exception("Job %s: unexpected error.", job.id)
+            return FAILED, None, {"code": "INTERNAL_ERROR", "message": "Unexpected server error."}
+
     def target():
         _current.set(job)
         try:
-            result = work()
-        except JobCancelled:
-            store.finish(job, CANCELLED)
-        except JobFailed as exc:
-            store.finish(job, FAILED, error={"code": exc.code, "message": exc.message})
-        except Exception:
-            logger.exception("Job %s: unexpected error.", job.id)
-            store.finish(job, FAILED, error={"code": "INTERNAL_ERROR", "message": "Unexpected server error."})
-        else:
-            store.finish(job, DONE, result=result)
+            with memory.track() as tracker:  # the job's peak RSS, logged at the end
+                status, result, error = execute()
+            store.finish(job, status, result=result, error=error, peak_mb=tracker.peak_mb)
         finally:
             if on_exit:
                 on_exit()
@@ -273,6 +283,9 @@ def set_stage(stage: str) -> None:
     store._update(job, change)
     if changed:
         logger.info("Job %s: stage %s after %.1fs (user %s).", job.id, stage, store._elapsed(job), job.user_id)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("Job %s: memory %.0f MB at stage %s (peak %.0f MB).",
+                         job.id, memory.rss_mb(), stage, memory.current_peak_mb() or 0)
 
 
 def add_total(units: int) -> None:
@@ -357,10 +370,47 @@ def page_done() -> None:
     _count(pages_done=1)
 
 
+def images_expected(count: int) -> None:
+    """Pre-scan result: candidate images in the file, counted without decoding.
+
+    Sets detail.images_total before any page is read. From then on it can
+    only go down (images_found), never up.
+    """
+    job = _current.get()
+    if job is None:
+        return
+
+    def change(j: Job) -> bool:
+        j.detail["images_total"] = max(0, count)
+        j.images_prescanned = True
+        return True
+
+    store._update(job, change)
+
+
 def images_found(count: int) -> None:
-    """Kept images; each is 2 progress units: its OCR, then its resolution."""
+    """Images that will actually be read (after the decorative/repeat filters and
+    the per-file limit); each is 2 progress units: its OCR, then its resolution.
+
+    Lowers detail.images_total to this number; never raises it above the pre-scan.
+    """
     add_total(2 * count)
-    _count(images_total=count)
+    job = _current.get()
+    if job is None:
+        return
+
+    def change(j: Job) -> bool:
+        if j.images_prescanned:
+            if count > j.detail["images_total"]:
+                logger.warning("Job %s: %d images to read, pre-scan counted %d; keeping %d.",
+                               j.id, count, j.detail["images_total"], j.detail["images_total"])
+            j.detail["images_total"] = min(j.detail["images_total"], count)
+        else:
+            j.detail["images_total"] += count
+        j.detail["images_done"] = min(j.detail["images_done"], j.detail["images_total"])
+        return True
+
+    store._update(job, change)
 
 
 def image_ocr_done() -> None:
@@ -368,9 +418,18 @@ def image_ocr_done() -> None:
 
 
 def images_done(count: int = 1) -> None:
-    """Images fully handled (OCR text kept, or the vision description done)."""
+    """Images fully handled (OCR text kept, or the vision description done).
+    Never counts past images_total."""
     advance(count)
-    _count(images_done=count)
+    job = _current.get()
+    if job is None or count <= 0:
+        return
+
+    def change(j: Job) -> bool:
+        j.detail["images_done"] = min(j.detail["images_done"] + count, j.detail["images_total"])
+        return True
+
+    store._update(job, change)
 
 
 # Generate.

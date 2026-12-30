@@ -60,6 +60,10 @@ def parse_docx(file_path: str) -> list[dict]:
     document = Document(file_path)
     paragraphs = [p for p in document.paragraphs]
 
+    # Pre-scan: inline images (DrawingML and VML) per paragraph, counted
+    # without decoding, so the job knows its image count up front.
+    jobs.images_expected(sum(len(_paragraph_images(p, document)) for p in paragraphs))
+
     # Per paragraph, in order: its stripped text and the images it references.
     # Job progress counts paragraphs read.
     jobs.pages_found(len(paragraphs))

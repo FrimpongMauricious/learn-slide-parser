@@ -13,7 +13,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     # One OpenMP thread per Tesseract process (several OCR jobs run at once).
-    OMP_THREAD_LIMIT=1
+    OMP_THREAD_LIMIT=1 \
+    # Fewer glibc malloc arenas: with many threads, the default (8 per core)
+    # fragments memory and keeps RSS high long after images are freed.
+    MALLOC_ARENA_MAX=2 \
+    # Memory-sensitive limits for a 512 MB instance (see README).
+    OCR_CONCURRENCY=2 \
+    VISION_CONCURRENCY=2 \
+    MAX_RSS_MB=420
 
 WORKDIR /app
 
