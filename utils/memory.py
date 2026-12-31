@@ -8,10 +8,15 @@ a subprocess and counts toward the container's memory limit too).
   calls reuse the outer tracker.
 - check(where): logs current/peak RSS at DEBUG and raises FileTooComplex when
   RSS is over MAX_RSS_MB (or the sampler saw it go over since the last check).
+- release(): hands freed heap memory back to the OS (glibc only), so RSS, and
+  so check(), sees memory that was freed as free.
 """
 import contextvars
+import ctypes
+import ctypes.util
 import logging
 import os
+import sys
 import threading
 from contextlib import contextmanager
 
@@ -22,9 +27,36 @@ logger = logging.getLogger(__name__)
 MAX_RSS_MB = float(os.getenv("MAX_RSS_MB", "420"))
 SAMPLE_INTERVAL_SECONDS = 0.05
 
-FILE_TOO_COMPLEX_MESSAGE = "This file has too many large images. Try a smaller part of it."
+FILE_TOO_COMPLEX_MESSAGE = "This file is too heavy to read right now. Try again, or try a smaller part of it."
 
 _process = psutil.Process()
+
+
+def _load_malloc_trim():
+    """glibc's malloc_trim, or None (not Linux, or another libc such as musl)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
+        trim = libc.malloc_trim
+    except (OSError, AttributeError):
+        return None
+    trim.argtypes, trim.restype = [ctypes.c_size_t], ctypes.c_int
+    return trim
+
+
+_malloc_trim = _load_malloc_trim()
+
+
+def release() -> None:
+    """Return freed heap memory to the OS.
+
+    glibc keeps freed blocks in its arenas, so RSS stays high after large
+    buffers (images, OCR arrays) are freed, and check() would count memory
+    that is free. malloc_trim(0) gives it back. No-op where unavailable.
+    """
+    if _malloc_trim is not None:
+        _malloc_trim(0)
 
 
 class FileTooComplex(Exception):

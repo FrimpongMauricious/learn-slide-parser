@@ -221,7 +221,7 @@ def test_memory_over_the_limit_fails_cleanly(vision, figure_ocr, monkeypatch):
     response = TestClient(main.app).post("/parse", files={"file": ("chart.png", _png(), "image/png")},
                                          headers=auth_headers())
     assert response.status_code == 422
-    assert response.json() == {"detail": "This file has too many large images. Try a smaller part of it.",
+    assert response.json() == {"detail": "This file is too heavy to read right now. Try again, or try a smaller part of it.",
                                "code": "FILE_TOO_COMPLEX"}
 
 
@@ -240,7 +240,7 @@ def test_memory_limit_fails_the_job_with_file_too_complex(vision, figure_ocr, mo
         time.sleep(0.01)
     assert body["status"] == "failed"
     assert body["error"] == {"code": "FILE_TOO_COMPLEX",
-                             "message": "This file has too many large images. Try a smaller part of it."}
+                             "message": "This file is too heavy to read right now. Try again, or try a smaller part of it."}
 
 
 def test_a_spike_seen_by_the_sampler_fails_the_next_check(monkeypatch):
@@ -285,6 +285,79 @@ def test_job_end_log_has_its_peak_memory(vision, figure_ocr, caplog, monkeypatch
     messages = [r.getMessage() for r in caplog.records if r.name == "utils.jobs"]
     assert any(re.match(r"Job \w+ done in [\d.]+s, peak memory \d+ MB\.$", m) for m in messages)
     assert any(re.match(r"Job \w+: memory \d+ MB at stage reading_images", m) for m in messages)
+
+
+# --- memory is released between images ------------------------------------------
+
+def _photo_page_pdf(path, pages=20, size=(1200, 1600)) -> str:
+    """One full-page photo per page and no text (phone photos of a printed
+    paper), so every page takes the rendered-page path. Stored Flate RGB."""
+    w, h = size
+    pdf = fitz.open()
+    for n in range(pages):
+        image = Image.linear_gradient("L").resize((w, h)).convert("RGB")
+        image.paste((n * 11 % 255, 90, 160), (0, n * 40, w, n * 40 + 30))  # each photo is distinct
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        page = pdf.new_page()
+        page.insert_image(page.rect, stream=buffer.getvalue())
+    pdf.save(path, deflate=True)
+    pdf.close()
+    return path
+
+
+def test_memory_stays_flat_across_photo_pages(tmp_path, monkeypatch):
+    """Regression: MuPDF's process-wide store kept every decoded page image
+    (~5.5 MB each here), so RSS climbed per image until FILE_TOO_COMPLEX."""
+    monkeypatch.setattr(iu, "ocr_image", lambda image: (" ".join(["word"] * 100), 100, 0.1))
+    after, lock, real = [], threading.Lock(), iu._load_and_ocr
+
+    def load_and_ocr(job):
+        real(job)
+        with lock:
+            after.append(memory.rss_mb())
+
+    monkeypatch.setattr(iu, "_load_and_ocr", load_and_ocr)
+    sections = parse_pdf(_photo_page_pdf(str(tmp_path / "photos.pdf")))
+    slides = iu.process_sections(sections)
+
+    assert len(after) == 20 and all(s["ocr_used"] for s in slides)
+    assert after[19] - after[1] <= 60, [round(v) for v in after]
+
+
+def test_pdf_loaders_empty_the_mupdf_store(tmp_path, monkeypatch):
+    from parsers import pdf_parser
+    shrinks = []
+    monkeypatch.setattr(pdf_parser.fitz.TOOLS, "store_shrink", lambda pct: shrinks.append(pct))
+    sections = parse_pdf(_photo_page_pdf(str(tmp_path / "photos.pdf"), pages=3, size=(300, 400)))
+    shrinks.clear()
+    for ref in (p for s in sections for p in s["parts"] if isinstance(p, iu.ImageRef)):
+        ref.loader()
+    assert shrinks == [100, 100, 100]  # once per image read
+
+
+def test_release_trims_the_heap_when_glibc_is_there(monkeypatch):
+    calls = []
+    monkeypatch.setattr(memory, "_malloc_trim", lambda pad: calls.append(pad) or 1)
+    memory.release()
+    assert calls == [0]
+    monkeypatch.setattr(memory, "_malloc_trim", None)
+    memory.release()  # no-op off glibc
+
+
+def test_images_are_trimmed_after_each_batch(vision, figure_ocr, monkeypatch):
+    releases = MagicMock()
+    monkeypatch.setattr(memory, "release", releases)
+    iu.process_sections([_section(*[_ref(_png(300 + i, seed=i)) for i in range(4)])])
+    assert releases.call_count == 4 // 2 + 1  # each batch, and once at the end
+
+
+def test_startup_logs_the_baseline_memory(caplog):
+    with caplog.at_level(logging.INFO, logger="main"):
+        with TestClient(main.app):
+            pass
+    assert any(re.match(r"Startup memory: \d+ MB RSS \(memory limit for files \d+ MB\)\.$", r.getMessage())
+               for r in caplog.records)
 
 
 # --- measured run (opt-in) ----------------------------------------------------------

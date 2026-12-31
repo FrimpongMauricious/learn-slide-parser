@@ -34,3 +34,6 @@ sample_uploads/
 
 # Logs
 *.log
+
+# Local test files (not ours to commit)
+tests/fixtures/EgoCome.pdf

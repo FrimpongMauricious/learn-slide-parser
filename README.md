@@ -189,7 +189,7 @@ words rendered at 150 dpi; PPTX pictures; DOCX body images, in document order):
 - **422** — the file could not be parsed (corrupted file, OCR failure, etc.).
 - **413** `{"detail": "...", "code": "FILE_TOO_LARGE"}` — the upload is over 20 MB
   (`MAX_UPLOAD_MB`). Also returned by `POST /parse/jobs`, with no job created.
-- **422** `{"detail": "This file has too many large images. Try a smaller part of it.",
+- **422** `{"detail": "This file is too heavy to read right now. Try again, or try a smaller part of it.",
   "code": "FILE_TOO_COMPLEX"}` — memory (this process plus its Tesseract
   subprocesses) went over `MAX_RSS_MB` (default 420) while reading the file. The
   request stops cleanly instead of the instance being killed.

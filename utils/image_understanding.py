@@ -562,10 +562,12 @@ def process_sections(sections: list[dict], stats: dict | None = None) -> list[di
             for job in batch:
                 _free(job)
             gc.collect()
+            memory.release()
             memory.check(f"after image {start + len(batch)}/{len(jobs)}")
     finally:
         for job in jobs:
             _free(job)
+        memory.release()  # also when a file fails part-way
 
     # 5. Assemble, in document order.
     slides = []

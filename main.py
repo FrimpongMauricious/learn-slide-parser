@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 import time
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
@@ -58,7 +59,16 @@ from utils.question_generator import (
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Slide Parser Service")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # Idle memory once everything is imported: the baseline that files add to
+    # (compare with MAX_RSS_MB and the instance's limit).
+    logger.info("Startup memory: %.0f MB RSS (memory limit for files %.0f MB).",
+                memory.rss_mb(), memory.MAX_RSS_MB)
+    yield
+
+
+app = FastAPI(title="Slide Parser Service", lifespan=_lifespan)
 
 # Maps a detected file_type to (parser function, extensions, mime types).
 SUPPORTED_TYPES = {
