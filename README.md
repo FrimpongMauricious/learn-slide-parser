@@ -134,8 +134,47 @@ Authorization: Bearer <access token>
   request with **500** `{"detail": "Authentication is not configured on the server."}`.
 - `GET /health` stays public.
 
-**Rate limit:** each user (token `sub`) may make at most **20** `/generate-questions`
-requests per hour (sliding window). The 21st gets **429** with a message such as
+### Generation tickets
+
+The parse and generate endpoints (sync and `/jobs`) also need a **one-time generation
+ticket** from the backend, which enforces the daily limit (free users get 3 per day,
+Premium unlimited). Calling the parser directly can't get around it.
+
+```
+Authorization: Bearer <access token>
+X-Generation-Ticket: <ticket>
+```
+
+- A ticket is a JWT signed with the same `JWT_SECRET` (HS256) with `aud="learn-parser"`,
+  `sub` = the user id, `jti` = the ticket id, `kind` (`UPLOAD` or `REGENERATE`) and `exp`.
+  Its `sub` must be the access token's `sub`.
+- Parse needs `kind: UPLOAD`; generate accepts `UPLOAD` or `REGENERATE`.
+- Each ticket starts **at most one parse and one generate**. If that run fails (or is
+  cancelled, or times out), the same ticket may start that step **once more**, so the
+  app's Retry works without a new ticket. It never starts a second run while one is
+  still going, and never after one succeeded. Requests refused before any work starts
+  (400 unsupported type, 413 too large, 429 hourly limit or too many jobs) don't use it.
+- Uses are kept in memory until the ticket expires (a restart forgets them, as it
+  forgets jobs).
+- Access tokens and tickets can't stand in for each other: an access token has no
+  `aud`, so it is never a ticket, and any token with an `aud` is refused as an access
+  token (**401**).
+
+| Problem                                                   | Response                                   |
+|-----------------------------------------------------------|--------------------------------------------|
+| No `X-Generation-Ticket`                                  | **403** `{"detail": ..., "code": "TICKET_REQUIRED"}` |
+| Bad signature, expired, wrong `aud`, another user's, wrong `kind` | **403** `{"detail": ..., "code": "TICKET_INVALID"}` |
+| Already used for this step                                | **409** `{"detail": ..., "code": "TICKET_USED"}` |
+
+The access token is checked first (401), then the ticket (403/409), then the hourly
+limit (429).
+
+`ENFORCE_TICKETS` (default `true`): set it to `false` only for a short transition.
+Requests without a ticket are then allowed, with a WARNING logged for each; a ticket
+that is sent is still checked and used up.
+
+**Rate limit** (a second safety net behind the tickets): each user (token `sub`) may
+make at most **20** `/generate-questions` requests per hour (sliding window). The 21st gets **429** with a message such as
 `"Too many question generation requests: the limit is 20 per hour. Try again in about 12 minutes."`
 and a `Retry-After` header (seconds). Every authenticated, valid request counts, even
 ones that end in a 503. `/parse` is not limited. Counts are kept in memory: they reset
@@ -287,8 +326,9 @@ Notes:
 - If a slide's AI response isn't valid JSON or doesn't have the expected fields and
   types, that slide's questions are dropped and a warning is logged — it does not fail
   the whole request.
-- **401** — missing or invalid access token; **429** — more than 20 requests in the
-  last hour for this user (see "Authentication" above).
+- **401** — missing or invalid access token; **403**/**409** — missing, invalid or used
+  generation ticket; **429** — more than 20 requests in the last hour for this user
+  (see "Authentication" above).
 - **500** — `ANTHROPIC_API_KEY` isn't configured (see "Setting up the Claude API key" above).
 - **503** `{"detail": "AI question generation is temporarily unavailable.", "code": "AI_UNAVAILABLE"}`
   — account-level failure (invalid key, billing problem, spend limit reached). Not
@@ -299,11 +339,13 @@ Notes:
 ## Background jobs (live progress)
 
 The same work as `/parse` and `/generate-questions`, run in the background so the app
-can show progress. The sync endpoints are unchanged. Same input and the same auth.
+can show progress. The sync endpoints are unchanged. Same input and the same auth,
+generation ticket included (a ticket's parse or generate can run as a job or sync, not both).
 
 - `POST /parse/jobs` (multipart `file`), `POST /generate-questions/jobs` (JSON) →
-  **202** `{"job_id": "..."}` right away. An unsupported file type (400), an invalid
-  body (422) or the hourly limit (429) is reported immediately, with no job created.
+  **202** `{"job_id": "..."}` right away. A ticket problem (403/409), an unsupported
+  file type (400), an invalid body (422) or the hourly limit (429) is reported
+  immediately, with no job created.
   Generate jobs count toward the same 20-per-hour limit.
 - `GET /jobs/{job_id}` →
   ```json
@@ -438,6 +480,7 @@ and a `.dockerignore` that keeps `.env`, `.git`, `tests/` and caches out of the 
    |---------------------|-----------------------------------------------------------------------|
    | `ANTHROPIC_API_KEY` | Your Claude API key.                                                  |
    | `JWT_SECRET`        | Exactly the same value as the backend's `JWT_SECRET` (32+ bytes).     |
+   | `ENFORCE_TICKETS`   | Leave unset (`true`). `false` only during the ticket rollout.         |
 
    Don't set `PORT` (Render provides it; the container listens on `${PORT:-8000}`) or
    `TESSERACT_CMD` (Tesseract is on `PATH` in the image). `OMP_THREAD_LIMIT=1` is set in
@@ -447,8 +490,8 @@ and a `.dockerignore` that keeps `.env`, `.git`, `tests/` and caches out of the 
    `https://<name>.onrender.com` URL.
 
 Notes:
-- The container runs **one** uvicorn worker on purpose: the per-user rate limit is kept
-  in memory, so more workers or instances would each keep their own count. Don't scale
+- The container runs **one** uvicorn worker on purpose: the per-user rate limit and the
+  used generation tickets are kept in memory, so more workers or instances would each keep their own count. Don't scale
   to multiple instances without moving the limit to shared storage (e.g. Redis).
 - LibreOffice isn't in the image, so legacy `.ppt`/`.doc` uploads return a `422`
   explaining that LibreOffice isn't installed. `.pptx`, `.docx`, `.pdf` and images work.

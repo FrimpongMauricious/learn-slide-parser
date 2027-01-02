@@ -58,6 +58,12 @@ def require_user(credentials: HTTPAuthorizationCredentials | None = Depends(_bea
             algorithms=[JWT_ALGORITHM],
             options={"require": ["exp", "sub"]},
         )
+        # Access tokens have no audience. Anything with one (e.g. a generation
+        # ticket, aud="learn-parser") is not an access token. PyJWT refuses it
+        # too when no audience is expected; checked here so that never depends
+        # on a library default.
+        if "aud" in claims:
+            raise jwt.InvalidAudienceError("an access token has no audience")
         user_id = str(uuid.UUID(claims["sub"]))  # the backend always puts a UUID here
     except (jwt.InvalidTokenError, ValueError, TypeError) as exc:
         logger.info("Rejected token: %s", type(exc).__name__)

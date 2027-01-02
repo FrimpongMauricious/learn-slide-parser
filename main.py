@@ -28,8 +28,9 @@ from utils.answer_quality import (
     question_flags,
     request_rng,
 )
-from utils import jobs, memory
+from utils import jobs, memory, tickets
 from utils.auth import check_generate_limit, require_user
+from utils.tickets import Ticket, TicketError, generate_ticket, parse_ticket
 from utils.concurrency import MAX_CONCURRENT_AI_CALLS, run_in_order
 from utils.image_understanding import process_sections
 from utils.legacy_converter import convert_legacy_office
@@ -125,6 +126,11 @@ def detect_file_type(filename: str, content_type: str | None) -> str | None:
                 return file_type
 
     return None
+
+
+@app.exception_handler(TicketError)
+async def _ticket_error(_request, exc: TicketError):
+    return JSONResponse(status_code=exc.status, content={"detail": exc.message, "code": exc.code})
 
 
 @app.get("/health")
@@ -278,16 +284,27 @@ def run_parse(upload_path: str, filename: str | None, file_type: str, is_legacy:
 
 
 @app.post("/parse")
-async def parse(file: UploadFile = File(...), user_id: str = Depends(require_user)):
+async def parse(file: UploadFile = File(...), user_id: str = Depends(require_user),
+                ticket: Ticket | None = Depends(parse_ticket)):
     ext, file_type, is_legacy = _upload_type(file)
-    tmp_dir, upload_path = await _save_upload(file, ext)
+    claim = tickets.claim(ticket, tickets.PARSE)
+    try:
+        tmp_dir, upload_path = await _save_upload(file, ext)
+    except BaseException:
+        if claim:
+            claim.release()  # nothing was read: the ticket isn't used
+        raise
+    succeeded = False
     try:
         # Parsing, OCR and image-description calls are blocking; run them off
         # the event loop.
         body = await run_in_threadpool(run_parse, upload_path, file.filename, file_type, is_legacy)
+        succeeded = True
     except ServiceError as exc:
         return _service_error_response(exc)
     finally:
+        if claim:
+            claim.finish(succeeded)
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return JSONResponse(body)
 
@@ -349,13 +366,27 @@ def _ai_unavailable_response() -> JSONResponse:
 
 
 @app.post("/generate-questions", response_model=GenerateQuestionsResponse)
-def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user)):
-    # Each request spends AI credit: cap it per user (429 past the limit).
-    check_generate_limit(user_id)
+def generate_questions(parsed: ParsedFileIn, user_id: str = Depends(require_user),
+                       ticket: Ticket | None = Depends(generate_ticket)):
+    claim = tickets.claim(ticket, tickets.GENERATE)
     try:
-        return run_generation(parsed)
+        # Each request spends AI credit: cap it per user (429 past the limit),
+        # a second safety net behind the tickets.
+        check_generate_limit(user_id)
+    except HTTPException:
+        if claim:
+            claim.release()
+        raise
+    succeeded = False
+    try:
+        response = run_generation(parsed)
+        succeeded = True
+        return response
     except ServiceError as exc:
         return _service_error_response(exc)
+    finally:
+        if claim:
+            claim.finish(succeeded)
 
 
 def run_generation(parsed: ParsedFileIn) -> GenerateQuestionsResponse:
@@ -628,14 +659,36 @@ def _accepted(job: jobs.Job) -> JSONResponse:
     return JSONResponse(status_code=202, content={"job_id": job.id})
 
 
+def _claim_for_job(ticket: Ticket | None, step: str, user_id: str, kind: str) -> tuple[jobs.Job, "tickets.Claim | None"]:
+    """Claims the ticket for this step, then creates the job it is used by."""
+    claim = tickets.claim(ticket, step)
+    try:
+        job = jobs.store.create(user_id, kind)
+    except BaseException:
+        if claim:
+            claim.release()
+        raise
+    if claim:
+        claim.attach(job)  # the job's status now says if a retry is allowed
+    return job, claim
+
+
+def _abandon(job: jobs.Job, claim: "tickets.Claim | None") -> None:
+    """The job never started its work: remove it and give the ticket use back."""
+    jobs.store.discard(job)
+    if claim:
+        claim.release()
+
+
 @app.post("/parse/jobs", status_code=202)
-async def parse_job(file: UploadFile = File(...), user_id: str = Depends(require_user)):
+async def parse_job(file: UploadFile = File(...), user_id: str = Depends(require_user),
+                    ticket: Ticket | None = Depends(parse_ticket)):
     ext, file_type, is_legacy = _upload_type(file)
-    job = jobs.store.create(user_id, "parse")
+    job, claim = _claim_for_job(ticket, tickets.PARSE, user_id, "parse")
     try:
         tmp_dir, upload_path = await _save_upload(file, ext)
     except BaseException:
-        jobs.store.discard(job)
+        _abandon(job, claim)
         raise
     jobs.run(
         job,
@@ -646,12 +699,13 @@ async def parse_job(file: UploadFile = File(...), user_id: str = Depends(require
 
 
 @app.post("/generate-questions/jobs", status_code=202)
-def generate_questions_job(parsed: ParsedFileIn, user_id: str = Depends(require_user)):
-    job = jobs.store.create(user_id, "generate")
+def generate_questions_job(parsed: ParsedFileIn, user_id: str = Depends(require_user),
+                           ticket: Ticket | None = Depends(generate_ticket)):
+    job, claim = _claim_for_job(ticket, tickets.GENERATE, user_id, "generate")
     try:
         check_generate_limit(user_id)  # counts toward the same hourly limit
     except HTTPException:
-        jobs.store.discard(job)
+        _abandon(job, claim)
         raise
     jobs.run(job, _as_job(lambda: run_generation(parsed).model_dump(mode="json")))
     return _accepted(job)

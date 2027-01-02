@@ -93,10 +93,10 @@ def test_missing_or_short_secret_refuses_requests(monkeypatch, ai):
 
 
 def test_generate_limit_is_20_per_user_per_hour(ai):
-    headers = auth_headers()
+    # A fresh ticket each time: the hourly limit is a second net behind tickets.
     for _ in range(auth.GENERATE_LIMIT_PER_HOUR):
-        assert _generate(headers).status_code == 200
-    response = _generate(headers)
+        assert _generate(auth_headers()).status_code == 200
+    response = _generate(auth_headers())
     assert response.status_code == 429
     detail = response.json()["detail"]
     assert "20 per hour" in detail and "Try again in about 60 minutes" in detail
@@ -104,7 +104,7 @@ def test_generate_limit_is_20_per_user_per_hour(ai):
 
     # Other users have their own budget; /parse is not limited.
     assert _generate(auth_headers(make_token(sub=random_user()))).status_code == 200
-    assert _parse(headers).status_code == 400
+    assert _parse(auth_headers()).status_code == 400
 
 
 def test_rejected_tokens_do_not_use_the_limit(ai):
